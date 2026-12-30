@@ -1,0 +1,16 @@
+build-*/
+# Nada do jogo entra aqui.
+*.iso
+*.gcm
+*.rvz
+*.wia
+*.ciso
+*.gcz
+*.dol
+*.gcbe
+gamefiles/
+saves/
+cache/
+*.log
+*-debug.patch
+*.zip

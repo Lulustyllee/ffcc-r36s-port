@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./Final Fantasy Crystal Chronicles.sh</path>
+    <name>Final Fantasy Crystal Chronicles</name>
+    <desc>A caravana de Tipa viaja pelo mundo em busca da mirra que renova o cristal e protege a vila do miasma. RPG de ação do GameCube em port nativo, sem emulador. No jogo, aperte Fn para abrir o menu.</desc>
+    <releasedate>20040209T000000</releasedate>
+    <developer>Square Enix</developer>
+    <publisher>Nintendo</publisher>
+    <genre>RPG de ação</genre>
+    <players>1</players>
+    <image>./ffcc/cover.png</image>
+  </game>
+</gameList>

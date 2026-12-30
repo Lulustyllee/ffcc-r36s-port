@@ -1,0 +1,1266 @@
+diff --git a/include/starlet/dsp/microcode.hpp b/include/starlet/dsp/microcode.hpp
+index 9c44c63..710a410 100644
+--- a/include/starlet/dsp/microcode.hpp
++++ b/include/starlet/dsp/microcode.hpp
+@@ -18,6 +18,7 @@ constexpr std::uint32_t kPikmin2Hash = 0x7d3da25c;          // Pikmin 2 (GPVE01)
+ constexpr std::uint32_t kTwilightPrincessHash = 0x395266e1; // Twilight Princess (GZ2E01)
+ constexpr std::uint32_t kGalaxyHash = 0x3591f8b3;           // Super Mario Galaxy (RMGE01)
+ constexpr std::uint32_t kAxHash = 0x3ea5d488;               // the SDK's AX library (Resident Evil 4, GRBE08)
++constexpr std::uint32_t kAxCrystalChroniclesHash = 0x37d7cc37; // the SDK of March 2003 (Crystal Chronicles, GCCE01), same voices and commands
+ constexpr std::uint32_t kAxEarlyHash = 0x64bc6168;          // its early version, from MusyX (Mario Party 4, GMPE01)
+ constexpr std::uint32_t kAxWiiHash = 0x656c0732;            // the Wii SDK's AX (New Super Mario Bros. Wii, SMNE01)
+ 
+@@ -78,6 +79,8 @@ public:
+     virtual void mail(std::uint32_t) = 0;
+     // The CPU's interrupt to the DSP (control register bit 1).
+     virtual void cpu_interrupt() {}
++    // After a mail that ends the microcode: the DSP is back in its boot ROM, which greets and takes the next upload.
++    virtual bool returned_to_boot_rom() const { return false; }
+ };
+ 
+ // FNV-1a over the IRAM image as the boot ROM uploads it.
+diff --git a/include/starlet/gx/direct.hpp b/include/starlet/gx/direct.hpp
+index cda76b1..6243a27 100644
+--- a/include/starlet/gx/direct.hpp
++++ b/include/starlet/gx/direct.hpp
+@@ -26,6 +26,9 @@ DirectProgramKey direct_program_key(const State&, const VertexLayout&, Framebuff
+ void direct_program_words(const State&, const VertexLayout&, FramebufferFetch, DirectShading,
+                           std::vector<std::uint32_t>&, std::uint8_t latched_normal = 0);
+ // The program word that depends on the TEV color registers, which State::bp_state_revision does not track.
++// A BP register no GX function writes. A host that replaces one of the game's effects names its fragment program there:
++// 1 is sphere_haze_fragment_source.
++constexpr std::uint8_t effect_register = 0x7f;
+ std::uint32_t direct_program_register_word(const State&, DirectShading);
+ // How many words direct_program_words writes for fast shading.
+ inline constexpr std::size_t fast_program_words = 101;
+@@ -51,7 +54,8 @@ struct DirectProgram {
+     std::uint32_t batched_options = 0;
+     std::uint8_t vertex_materials = 0; // Batched only: the result of transform_vertex_materials.
+     bool instanced = false;            // Fast only.
+-    std::uint8_t affine = 0;           // Fast coordinates with q == 1.
++    std::uint8_t affine = 0;
++    std::uint8_t effect = 0; // What effect_register held.           // Fast coordinates with q == 1.
+     std::uint8_t biased_maps = 0;      // Fast only: maps sampled with uGxSamplerBias.
+     std::uint8_t fog = 0;              // Fast only: fog type | orthographic << 3 | range adjustment << 4.
+     ZTextureProgram z_texture;
+diff --git a/include/starlet/gx/fast_shader.hpp b/include/starlet/gx/fast_shader.hpp
+index 894fe25..5d6bc5e 100644
+--- a/include/starlet/gx/fast_shader.hpp
++++ b/include/starlet/gx/fast_shader.hpp
+@@ -14,6 +14,14 @@ namespace starlet::gx {
+ // fog: type | orthographic << 3 | range << 4. zero_alpha: see batched_zero_alpha_exact.
+ // wide_registers: registers that can leave 0..255, bit 2i the color of register i and 2i + 1 its alpha.
+ // biased_maps: maps with an LOD bias uniform. Mali r20 runs an extra GPU job per draw for each such program.
++// Haze outside a sphere and its rim, blended over the scene from the depth in the tile buffer, for a full-screen quad.
++// Texture coordinates, in view space: 0 the pixel's x and y at distance 1; 1 the center's x and y; 2 its z, and the
++// radius; 3 the depth's offset and scale, distance = scale / (depth - offset); 4 a pixel's width at distance 1. Constant
++// colors 0 and 1 are the haze's and the rim's. Needs GL_ARM_shader_framebuffer_fetch_depth_stencil.
++std::string sphere_haze_fragment_source(std::uint8_t affine);
++// Set when a renderer starts.
++bool depth_fetch_supported();
++void set_depth_fetch_supported(bool);
+ std::string fast_fragment_source(const TevPipeline&, const IndirectSnapshot&, std::uint8_t maps, bool early_depth,
+                                  bool constant_alpha, bool batched = false, std::uint8_t affine = 0,
+                                  std::uint8_t fog = 0, std::uint8_t wide_registers = 0, const ZTextureProgram& = {},
+diff --git a/include/starlet/gx/gles/renderer.hpp b/include/starlet/gx/gles/renderer.hpp
+index 2c82874..0436471 100644
+--- a/include/starlet/gx/gles/renderer.hpp
++++ b/include/starlet/gx/gles/renderer.hpp
+@@ -166,6 +166,8 @@ public:
+     // With the direct path active, a retrace showing the same XFB and extent as the last presentation returns false
+     // without presenting or swapping.
+     bool present_framebuffer(const FramebufferView&, int drawable_width, int drawable_height, bool black = false);
++    // The next present_framebuffer shows its frame even if it is the last one again.
++    void present_again();
+     void wait_until_idle() override;
+     // Swaps the EFB colour for a cleared spare and back, so only the 160x114 and 80x57 levels and one additive
+     // full-screen pass are drawn. An approximation: copies keep 8-bit channels and the 80x57 level samples the 160x114
+diff --git a/include/starlet/gx/indirect.hpp b/include/starlet/gx/indirect.hpp
+index 6997bc4..19c2ac1 100644
+--- a/include/starlet/gx/indirect.hpp
++++ b/include/starlet/gx/indirect.hpp
+@@ -8,11 +8,14 @@ struct IndirectLookup {
+     std::uint8_t map = 0, coordinate = 0, shift_s = 0, shift_t = 0;
+ };
+ struct IndirectStage {
+-    std::uint8_t lookup = 0, matrix = 0, bias = 0; // matrix 0: no offset; 1..3: a static matrix.
++    // matrix 0: no offset; 1..3: a static matrix; 5..7 and 9..11: the stage's coordinate times the sample's S or T.
++    std::uint8_t lookup = 0, matrix = 0, bias = 0;
+     // 0 none, 1..5 modulo 256..16 texels, 6 zero.
+     std::uint8_t wrap_s = 0, wrap_t = 0;
+     std::uint8_t format = 0;         // 0 all 8 bits, 1..3 the low 5, 4 or 3 with a bias of 1.
+     std::uint8_t lod_unmodified = 0; // 1: LOD from the coordinate before wrapping and offset.
++    std::uint8_t feedback = 0;       // 1: adds the previous stage's coordinate.
++    std::uint8_t chained = 0;        // 1: the next stage adds this one's coordinate, which it needs even untextured.
+ };
+ struct IndirectMatrix {
+     std::array<std::array<std::int32_t, 4>, 2> rows{}; // Three signed 11-bit coefficients and the exponent.
+@@ -29,7 +32,7 @@ struct IndirectCapture {
+     std::shared_ptr<const IndirectSnapshot> snapshot;
+     explicit operator bool() const { return static_cast<bool>(status); }
+ };
+-// Feedback, bump alpha and dynamic matrices are errors.
++// Bump alpha is an error.
+ IndirectCapture capture_indirect(const State&, const TevPipeline&);
+ 
+ // S17.7; the hardware's exact rounding is unknown.
+@@ -39,7 +42,15 @@ std::array<std::int32_t, 2> evaluate_indirect_offset(const IndirectMatrix&, TevC
+ std::string indirect_sample_glsl(const IndirectStage&, const std::string& sample);
+ std::string indirect_bias_glsl(const IndirectStage&);
+ const char* indirect_offset_glsl();
+-inline bool indirect_coordinate(const IndirectStage& s) { return s.matrix || s.wrap_s || s.wrap_t; }
++inline bool indirect_coordinate(const IndirectStage& s) {
++    return s.matrix || s.wrap_s || s.wrap_t || s.feedback || s.chained;
++}
++inline bool indirect_matrix_valid(unsigned matrix) { return matrix < 12 && (!matrix || (matrix & 3)); }
++inline bool indirect_chained(const IndirectSnapshot& snapshot) {
++    for (const auto& s : snapshot.stages)
++        if (s.chained) return true;
++    return false;
++}
+ inline bool indirect_coordinates(const IndirectSnapshot& snapshot) {
+     for (const auto& s : snapshot.stages)
+         if (indirect_coordinate(s)) return true;
+@@ -47,5 +58,7 @@ inline bool indirect_coordinates(const IndirectSnapshot& snapshot) {
+ }
+ // base is an ivec2 expression in S17.7.
+ std::string indirect_wrap_glsl(const IndirectStage&, const std::string& base);
++// The offset expression, an ivec2, with either shader's gxIndirectOffset and gxIndirectDynamic. base as above.
++std::string indirect_offset_call_glsl(const IndirectStage&, const std::string& base);
+ 
+ } // namespace starlet::gx
+diff --git a/include/starlet/gx/texture_copy.hpp b/include/starlet/gx/texture_copy.hpp
+index 0d0a8a7..7b0fd94 100644
+--- a/include/starlet/gx/texture_copy.hpp
++++ b/include/starlet/gx/texture_copy.hpp
+@@ -26,6 +26,7 @@ struct TextureCopy {
+     int destination_width() const { return half_scale ? width / 2 : width; }
+     int destination_height() const { return half_scale ? height / 2 : height; }
+     std::optional<EfbClear> clear;
++    int clear_width = 0; // The width clear covers: more than width when the stride cut the copy.
+ };
+ TextureCopy plan_texture_copy(const State&, TextureCopyRegisters, bool clear);
+ std::size_t texture_copy_bytes(const TextureCopy&);
+diff --git a/include/starlet/gx/transform.hpp b/include/starlet/gx/transform.hpp
+index e04118b..e4e6648 100644
+--- a/include/starlet/gx/transform.hpp
++++ b/include/starlet/gx/transform.hpp
+@@ -42,6 +42,9 @@ struct TransformPipeline {
+     bool clipping_disabled = false;
+     // TransformUniforms::latched_normal replaces the missing normal.
+     bool latched_normal = false;
++    // The vertices carry a normal alone: TransformUniforms::latched_normal gives the binormal and tangent.
++    bool latched_tangents = false;
++    bool latched() const { return latched_normal || latched_tangents; }
+ };
+ struct TransformLight {
+     TransformVector color{}; // 0..255.
+diff --git a/src/dsp/ax.cpp b/src/dsp/ax.cpp
+index 2b62aad..62a1cd1 100644
+--- a/src/dsp/ax.cpp
++++ b/src/dsp/ax.cpp
+@@ -7,8 +7,10 @@
+ #include "accelerator.hpp"
+ #include "ax_mix_arm.hpp"
+ #include "jaudio.hpp"
++#include "render_thread.hpp"
+ #include "starlet/dsp/coef_rom.hpp"
+ 
++#include <atomic>
+ #include <cstdarg>
+ #include <cstddef>
+ #include <cstdint>
+@@ -116,12 +118,14 @@ s64 rounded_product(s64 prod) {
+ template <bool Early> class Ax final : public Microcode {
+ public:
+     Ax(Host& host, const Options& options)
+-        : host_(host), verbosity_(options.verbosity), skip_voices_(options.skip_voices), coef_(coef_rom()) {
++        : host_(host), verbosity_(options.verbosity), skip_voices_(options.skip_voices),
++          inline_(options.render_inline), coef_(coef_rom()) {
+         accel_.memory.bytes = host.aram();
+     }
+     const char* name() const override { return v_.name; }
+ 
+     void start() override {
++        thread_.drain();
+         std::memset(dram_, 0, sizeof dram_);
+         accel_ = Accelerator<AramMemory>{};
+         accel_.memory.bytes = host_.aram();
+@@ -131,6 +135,8 @@ public:
+     }
+ 
+     void mail(u32 value) override {
++        // The SDK sends nothing before DCD10002, so this waits only after a reset.
++        thread_.drain();
+         switch (wait_) {
+         case Wait::list_length:
+             if ((value >> 16) != 0xBABE) {
+@@ -141,9 +147,10 @@ public:
+             wait_ = Wait::list_address;
+             return;
+         case Wait::list_address:
+-            wait_ = Wait::list_length;
+-            dma_in(kList, value & 0x7FFFFFFFu, list_bytes_, DmaData::samples);
+-            run_list(kList);
++            wait_ = Wait::resume;
++            list_ = value & 0x7FFFFFFFu;
++            if (inline_) render();
++            else thread_.submit();
+             return;
+         case Wait::resume:
+             switch (value & 0xFFFF) {
+@@ -152,14 +159,17 @@ public:
+                 host_.send_mail(0xDCD10001u, true);
+                 return;
+             case 3: wait_ = Wait::list_length; return;
+-            default: unsupported("resume mail %08x (task switch or boot ROM)", value); return;
++            case 2: wait_ = Wait::boot_rom; return;
++            default: unsupported("resume mail %08x (task switch)", value); return;
+             }
++        case Wait::boot_rom:
+         case Wait::stalled: return;
+         }
+     }
++    bool returned_to_boot_rom() const override { return wait_ == Wait::boot_rom; }
+ 
+ private:
+-    enum class Wait { list_length, list_address, resume, stalled };
++    enum class Wait { list_length, list_address, resume, boot_rom, stalled };
+ 
+ #if defined(__GNUC__)
+     __attribute__((format(printf, 2, 3)))
+@@ -205,6 +215,11 @@ private:
+         return (static_cast<u32>(hi) << 16) | next_word();
+     }
+ 
++    void render() {
++        dma_in(kList, list_, list_bytes_, DmaData::samples);
++        run_list(kList);
++    }
++
+     void run_list(u16 start) {
+         ar0_ = start;
+         for (;;) {
+@@ -236,7 +251,6 @@ private:
+             }
+             case kCmdOutput: output(); break;
+             case kCmdEnd:
+-                wait_ = Wait::resume;
+                 host_.send_mail(0xDCD10002u, true);
+                 return;
+             case kCmdDpl2AuxB: dpl2_aux_b(); break;
+@@ -842,13 +856,20 @@ private:
+     Host& host_;
+     const int verbosity_;
+     const bool skip_voices_;
++    const bool inline_;
+     const s16* coef_;
+     u16 dram_[kDramWords] = {};
+     Accelerator<AramMemory> accel_;
+-    Wait wait_ = Wait::stalled;
++    std::atomic<Wait> wait_{Wait::stalled};
++    u32 list_ = 0; // this and the state above are the render thread's while it has a job
+     u16 list_bytes_ = 0;
+     u16 ar0_ = 0;
+     int reported_ = 0;
++    RenderThread thread_{[this] {
++                             render();
++                             return true;
++                         },
++                         true};
+ };
+ 
+ template <bool Early> void Ax<Early>::unsupported(const char* format, ...) {
+diff --git a/src/dsp/microcode.cpp b/src/dsp/microcode.cpp
+index 895211d..e6b197e 100644
+--- a/src/dsp/microcode.cpp
++++ b/src/dsp/microcode.cpp
+@@ -47,6 +47,7 @@ std::unique_ptr<Microcode> create_microcode(std::uint32_t hash, Host& host, cons
+     case kTwilightPrincessHash:
+     case kGalaxyHash: return create_jasystem_later(host, hash, options);
+     case kAxHash:
++    case kAxCrystalChroniclesHash:
+     case kAxEarlyHash: return create_ax(host, hash, options);
+     case kAxWiiHash: return create_ax_wii(host, options);
+     default: return nullptr;
+diff --git a/src/gx/direct.cpp b/src/gx/direct.cpp
+index 777d9e9..6f13a0b 100644
+--- a/src/gx/direct.cpp
++++ b/src/gx/direct.cpp
+@@ -155,7 +155,9 @@ struct NoDraws : CommandSink {
+ }
+ 
+ std::uint32_t direct_program_register_word(const State& state, DirectShading shading) {
+-    return shading == DirectShading::fast ? wide_registers(state) | std::uint32_t{biased_maps(state)} << 8 : 0;
++    return shading == DirectShading::fast ? wide_registers(state) | std::uint32_t{biased_maps(state)} << 8 |
++                                                (state.bp(effect_register) & 0xffu) << 16
++                                          : 0;
+ }
+ 
+ bool direct_program_state(const std::vector<std::uint32_t>& words, State& state, VertexLayout& layout,
+@@ -213,6 +215,7 @@ bool direct_program_state(const std::vector<std::uint32_t>& words, State& state,
+     }
+     for (unsigned map = 0; map < 8; ++map)
+         if (wide & (0x100u << map)) bp((map < 4 ? 0x80 : 0xa0) + map % 4, 0x220);
++    bp(effect_register, wide >> 16 & 0xffu);
+     if (!ok) return false;
+     state = decoder.state();
+     layout = {};
+@@ -251,7 +254,8 @@ auto fields(const TevStage& s) {
+ }
+ auto fields(const IndirectLookup& l) { return std::tie(l.map, l.coordinate, l.shift_s, l.shift_t); }
+ auto fields(const IndirectStage& s) {
+-    return std::tie(s.lookup, s.matrix, s.bias, s.wrap_s, s.wrap_t, s.format, s.lod_unmodified);
++    return std::tie(s.lookup, s.matrix, s.bias, s.wrap_s, s.wrap_t, s.format, s.lod_unmodified,
++                    s.feedback, s.chained);
+ }
+ template <class T, std::size_t N>
+ bool same(const std::array<T, N>& a, const std::array<T, N>& b, std::size_t count = N) {
+@@ -261,7 +265,7 @@ bool same(const std::array<T, N>& a, const std::array<T, N>& b, std::size_t coun
+ auto fields(const TransformPipeline& t) {
+     return std::tie(t.color_count, t.texgen_count, t.computed_colors, t.raster_colors, t.normal_components,
+                     t.vertex_colors, t.vertex_texcoords, t.orthographic, t.dual_texture, t.clipping_disabled,
+-                    t.latched_normal);
++                    t.latched_normal, t.latched_tangents);
+ }
+ auto fields(const TevPipeline& t) {
+     return std::tie(t.stage_count, t.alpha_compare, t.alpha_logic, t.z_texture_op, t.z_texture_type,
+@@ -273,7 +277,7 @@ auto fields(const PixelPlan& p) {
+ }
+ auto fields(const DirectProgram& p) {
+     return std::tie(p.maps, p.mip_maps, p.rgba6, p.needs_fetch, p.early_depth, p.fast, p.constant_alpha, p.batched,
+-                    p.batched_options, p.vertex_materials, p.instanced, p.affine, p.biased_maps, p.fog, p.z_texture.op,
++                    p.effect, p.batched_options, p.vertex_materials, p.instanced, p.affine, p.biased_maps, p.fog, p.z_texture.op,
+                     p.z_texture.type, p.z_texture.depth, p.indirect.lookup_mask, p.vertex, p.fragment);
+ }
+ } // namespace
+@@ -310,12 +314,13 @@ DirectProgramResult plan_direct_program(const State& state, const VertexLayout&
+         const auto use = tev_input_use(stage);
+         if (use.raster_mask & ~p->transform.computed_colors)
+             return fail(DrawError::missing_input, "TEV consumes an unavailable raster color");
+-        if (!tev_stage_samples(p->tev, i)) continue;
++        const auto& s = p->indirect.stages[i];
++        const bool samples = tev_stage_samples(p->tev, i);
++        if (!samples && !s.chained) continue;
+         if (stage.texture_coord >= p->transform.texgen_count)
+             return fail(DrawError::missing_input, "TEV consumes an unavailable texture coordinate");
+-        direct_maps |= 1u << stage.texture_map;
+-        const auto& s = p->indirect.stages[i];
+-        if (s.matrix > 3 || s.lookup > 3 || s.bias > 7 || s.wrap_s > 6 || s.wrap_t > 6 ||
++        if (samples) direct_maps |= 1u << stage.texture_map;
++        if (!indirect_matrix_valid(s.matrix) || s.lookup > 3 || s.bias > 7 || s.wrap_s > 6 || s.wrap_t > 6 ||
+             (s.matrix && !(p->indirect.lookup_mask & (1u << s.lookup))))
+             return fail(DrawError::unsupported_state, "invalid captured indirect stage");
+     }
+@@ -358,7 +363,9 @@ DirectProgramResult plan_direct_program(const State& state, const VertexLayout&
+                                                     batched, p->affine, true, instanced, vertex_fog ? p->fog : 0);
+         if (!vertex) return fail(DrawError::transform, vertex.status.message);
+         p->vertex = vertex.source;
+-        p->fragment = fast_fragment_source(p->tev, p->indirect, p->maps, p->early_depth, p->constant_alpha, batched,
++        p->effect = static_cast<std::uint8_t>(state.bp(effect_register));
++        if (p->effect == 1) p->fragment = sphere_haze_fragment_source(p->affine);
++        else p->fragment = fast_fragment_source(p->tev, p->indirect, p->maps, p->early_depth, p->constant_alpha, batched,
+                                            p->affine, p->fog, wide_registers(state), p->z_texture,
+                                            (batched_options & batched_zero_alpha) != 0, vertex_fog, p->biased_maps);
+         return {{}, std::move(p)};
+@@ -449,8 +456,15 @@ DrawStatus plan_direct_textures(const State& state, const DirectProgram& program
+     };
+     for (unsigned i = 0; i < program.tev.stage_count; ++i) {
+         const auto& stage = program.tev.stages[i];
+-        if (!tev_stage_samples(program.tev, i)) continue;
++        const bool samples = tev_stage_samples(program.tev, i);
++        if (!samples && !program.indirect.stages[i].chained) continue;
+         if (const auto error = check_scale(stage.texture_coord)) return reject(DrawError::unsupported_state, error);
++        if (!samples) {
++            const auto scale = coordinate_scale(stage.texture_coord);
++            out.coordinate_scale[i] = {{float(scale.s), float(scale.t)}};
++            out.image_size[i] = {{1, 1}};
++            continue;
++        }
+         const auto& d = out.textures[stage.texture_map];
+         const auto scale = coordinate_scale(stage.texture_coord);
+         // The register's size even with a TextureExtent: coordinates stay normalized to the whole texture.
+diff --git a/src/gx/draw.cpp b/src/gx/draw.cpp
+index 4229e9e..74d6a31 100644
+--- a/src/gx/draw.cpp
++++ b/src/gx/draw.cpp
+@@ -317,7 +317,16 @@ GlesDrawResult plan_gles_draw(const DrawPacket& packet, FramebufferFetch fetch,
+         const auto use = tev_input_use(stage);
+         if (use.raster_mask & ~packet.transform->pipeline.computed_colors)
+             return reject("TEV raster input is absent from the transform");
+-        if (!tev_stage_samples(packet.tev->pipeline, i)) continue;
++        if (!tev_stage_samples(packet.tev->pipeline, i)) {
++            if (packet.indirect->stages[i].chained) {
++                if (stage.texture_coord >= packet.transform->pipeline.texgen_count)
++                    return reject("chained indirect stage consumes an unavailable coordinate");
++                const auto& scale = packet.raster->coordinates[stage.texture_coord];
++                p.coordinate_scale[i] = {{float(scale.s), float(scale.t)}};
++                p.image_size[i] = {{1, 1}};
++            }
++            continue;
++        }
+         const auto error = sampling(stage.texture_map, stage.texture_coord);
+         if (!error.empty()) return reject(error);
+         const auto& desc = packet.textures[stage.texture_map]->descriptor();
+@@ -325,7 +334,7 @@ GlesDrawResult plan_gles_draw(const DrawPacket& packet, FramebufferFetch fetch,
+         p.coordinate_scale[i] = {{float(scale.s) / desc.width, float(scale.t) / desc.height}};
+         p.image_size[i] = {{float(desc.width), float(desc.height)}};
+         const auto& indirect = packet.indirect->stages[i];
+-        if (indirect.matrix > 3 || indirect.lookup > 3 || indirect.bias > 7 ||
++        if (!indirect_matrix_valid(indirect.matrix) || indirect.lookup > 3 || indirect.bias > 7 ||
+             (indirect.matrix && !(packet.indirect->lookup_mask & (1u << indirect.lookup))))
+             return reject("invalid captured indirect stage");
+     }
+@@ -333,7 +342,7 @@ GlesDrawResult plan_gles_draw(const DrawPacket& packet, FramebufferFetch fetch,
+     for (unsigned i = 0; i < packet.tev->pipeline.stage_count; ++i) {
+         const auto& stage = packet.indirect->stages[i];
+         p.key.insert(p.key.end(),
+-                     {stage.matrix, stage.lookup,
++                     {static_cast<std::uint8_t>(stage.matrix | stage.feedback << 4 | stage.chained << 5), stage.lookup,
+                       static_cast<std::uint8_t>(stage.bias | stage.format << 3 | stage.lod_unmodified << 5),
+                       static_cast<std::uint8_t>(stage.wrap_s | stage.wrap_t << 3)});
+     }
+@@ -463,7 +472,8 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+              << "in vec4 gx_color0;\nin vec4 gx_color1;\n";
+     std::uint8_t coordinates = 0;
+     for (unsigned i = 0; i < tev_pipeline.stage_count; ++i)
+-        if (tev_stage_samples(tev_pipeline, i)) coordinates |= 1u << tev_pipeline.stages[i].texture_coord;
++        if (tev_stage_samples(tev_pipeline, i) || indirect.stages[i].chained)
++            coordinates |= 1u << tev_pipeline.stages[i].texture_coord;
+     for (unsigned i = 0; i < 4; ++i)
+         if (indirect.lookup_mask & (1u << i)) coordinates |= 1u << indirect.lookups[i].coordinate;
+     for (unsigned i = 0; i < 8; ++i)
+@@ -511,19 +521,15 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+         }
+     for (unsigned i = 0; i < tev_pipeline.stage_count; ++i) {
+         const auto& stage = tev_pipeline.stages[i];
+-        if (!tev_stage_samples(tev_pipeline, i)) continue;
+         const auto& stage_indirect = indirect.stages[i];
++        const bool sampled_stage = tev_stage_samples(tev_pipeline, i);
++        if (!sampled_stage && !stage_indirect.chained) continue;
+         if (indirect_coordinate(stage_indirect)) {
+             fragment << "    ivec2 base" << i << "=ivec2((gx_tex" << unsigned(stage.texture_coord) << ".xy/gx_tex"
+                      << unsigned(stage.texture_coord) << ".z)*uGxCoordinateScale[" << i << "]*uGxImageSize[" << i
+                      << "]*128.0);\n";
+-            if (stage_indirect.matrix)
+-                fragment << "    ivec2 offset" << i << "=gxIndirectOffset("
+-                         << indirect_sample_glsl(stage_indirect,
+-                                                 "indirectSample" + std::to_string(unsigned(stage_indirect.lookup)))
+-                         << ",uGxIndirectRows[" << (stage_indirect.matrix - 1) * 2 << "],uGxIndirectRows["
+-                         << (stage_indirect.matrix - 1) * 2 + 1 << "]," << indirect_bias_glsl(stage_indirect) << ");\n";
+-            else fragment << "    ivec2 offset" << i << "=ivec2(0);\n";
++            fragment << "    ivec2 offset" << i << "="
++                     << indirect_offset_call_glsl(stage_indirect, "base" + std::to_string(i)) << ";\n";
+             const auto uv = "vec2(fixed" + std::to_string(i) + ")/(128.0*uGxImageSize[" + std::to_string(i) + "])";
+             auto sampled = sample_expression(stage.texture_map, uv);
+             if (stage_indirect.lod_unmodified) {
+@@ -539,9 +545,10 @@ std::string gles_fragment_source(const TevPipeline& tev_pipeline, const std::str
+                                     unmodified + "))";
+             }
+             fragment << "    ivec2 fixed" << i << "=(" << indirect_wrap_glsl(stage_indirect, "base" + std::to_string(i))
+-                     << "+offset" << i << ")&ivec2(0xffffff);\n"
+-                     << "    fixed" << i << "=(fixed" << i << "&ivec2(0x7fffff))-(fixed" << i << "&ivec2(0x800000));\n"
+-                     << "    samples[" << i << "]=gxQuantize(" << sampled << ");\n";
++                     << "+offset" << i << (stage_indirect.feedback ? "+fixed" + std::to_string(i - 1) : "")
++                     << ")&ivec2(0xffffff);\n"
++                     << "    fixed" << i << "=(fixed" << i << "&ivec2(0x7fffff))-(fixed" << i << "&ivec2(0x800000));\n";
++            if (sampled_stage) fragment << "    samples[" << i << "]=gxQuantize(" << sampled << ");\n";
+         } else {
+             fragment << "    samples[" << i << "]=gxQuantize("
+                      << sample_expression(stage.texture_map, "(gx_tex" + std::to_string(stage.texture_coord) +
+diff --git a/src/gx/fast_shader.cpp b/src/gx/fast_shader.cpp
+index f99a43f..a1efe2a 100644
+--- a/src/gx/fast_shader.cpp
++++ b/src/gx/fast_shader.cpp
+@@ -1,6 +1,7 @@
+ #include "starlet/gx/fast_shader.hpp"
+ #include "starlet/gx/raster.hpp"
+ 
++#include <atomic>
+ #include <algorithm>
+ #include <array>
+ #include <sstream>
+@@ -86,6 +87,10 @@ ivec2 gxIndirectOffset(ivec4 texel, ivec4 rowS, ivec4 rowT, ivec3 bias) {
+     ivec2 dots = ivec2(rowS.x*v.x + rowS.y*v.y + rowS.z*v.z, rowT.x*v.x + rowT.y*v.y + rowT.z*v.z);
+     return (dots >> rowS.w) * rowT.w;
+ }
++// The static matrices' shift holds 3 of a dynamic one's 8 fraction bits.
++ivec2 gxIndirectDynamic(ivec2 base, int factor, ivec4 rowS, ivec4 rowT) {
++    return ((base*factor) >> (rowS.w+5)) * rowT.w;
++}
+ )";
+ }
+ 
+@@ -140,6 +145,32 @@ std::optional<unsigned> alpha_test_minimum(const TevPipeline& tev, const std::ar
+     return {};
+ }
+ 
++std::string sphere_haze_fragment_source(std::uint8_t affine) {
++    std::ostringstream f;
++    f << "#version 310 es\n#extension GL_ARM_shader_framebuffer_fetch_depth_stencil : require\n"
++         "precision mediump float;\n";
++    for (unsigned i = 0; i < 5; ++i) f << "in highp " << ((affine >> i) & 1 ? "vec2" : "vec3") << " gx_tex" << i << ";\n";
++    f << R"GLSL(uniform vec4 uGxTevKonst[4];
++layout(location=0) out vec4 gxFragmentColor;
++void main() {
++    highp float distance = gx_tex3.y / (gl_LastFragDepthARM - gx_tex3.x);
++    highp vec3 from = vec3(gx_tex0.xy * distance - gx_tex1.xy, -distance - gx_tex2.x);
++    // In pixels, for a surface that faces the camera.
++    highp float outside = (length(from) - gx_tex2.y) / (distance * gx_tex4.x);
++    float haze = clamp(outside + 0.5, 0.0, 1.0) * uGxTevKonst[0].a;
++    float rim = clamp(1.5 - 0.8 * abs(outside), 0.0, 1.0) * uGxTevKonst[1].a;
++    float behind = haze * (1.0 - rim), alpha = rim + behind;
++    gxFragmentColor = vec4((uGxTevKonst[1].rgb * rim + uGxTevKonst[0].rgb * behind) / max(alpha, 0.004), alpha);
++}
++)GLSL";
++    return f.str();
++}
++namespace {
++std::atomic<bool> depth_fetch{false};
++}
++bool depth_fetch_supported() { return depth_fetch.load(std::memory_order_relaxed); }
++void set_depth_fetch_supported(bool on) { depth_fetch.store(on, std::memory_order_relaxed); }
++
+ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot& indirect, std::uint8_t maps,
+                                  bool early_depth, bool constant_alpha, bool batched, std::uint8_t affine,
+                                  std::uint8_t fog, std::uint8_t wide_registers, const ZTextureProgram& z_texture,
+@@ -151,7 +182,7 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+       << "in mediump vec4 gx_color0;\nin mediump vec4 gx_color1;\n";
+     std::uint8_t coordinates = 0;
+     for (unsigned i = 0; i < tev.stage_count; ++i)
+-        if (tev_stage_samples(tev, i)) coordinates |= 1u << tev.stages[i].texture_coord;
++        if (tev_stage_samples(tev, i) || indirect.stages[i].chained) coordinates |= 1u << tev.stages[i].texture_coord;
+     for (unsigned i = 0; i < 4; ++i)
+         if (indirect.lookup_mask & (1u << i)) coordinates |= 1u << indirect.lookups[i].coordinate;
+     for (unsigned i = 0; i < 8; ++i)
+@@ -213,6 +244,7 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+         f << "    vec4 r" << i << "="
+           << (batched ? "gx_register" + std::to_string(i) : "uGxTevRegisters[" + std::to_string(i) + "]") << ";\n";
+     f << "    vec4 l0,l1,l2,l3;\n";
++    if (indirect_chained(indirect)) f << "    ivec2 gxChain=ivec2(0);\n";
+     std::array<bool, 4> low_current{};
+     // Known to hold 0..1.
+     std::array<bool, 4> unit_color{}, unit_alpha{};
+@@ -225,22 +257,20 @@ std::string fast_fragment_source(const TevPipeline& tev, const IndirectSnapshot&
+         f << "    { // stage " << i << "\n";
+         const bool z_lookup = z_code && i + 1u == tev.stage_count;
+         const auto use = tev_input_use(stage);
+-        if (use.texture || z_lookup) {
+-            const auto c = std::to_string(unsigned(stage.texture_coord));
+-            const auto& s = indirect.stages[i];
+-            std::string uv;
++        const auto& s = indirect.stages[i];
++        std::string uv;
++        if (use.texture || z_lookup || s.chained) {
+             if (indirect_coordinate(s)) {
+                 f << "        ivec2 base=ivec2(" << uv_of(stage.texture_coord) << "*uGxCoordinateScale[" << i
+                   << "]*uGxImageSize[" << i << "]*128.0);\n";
+-                if (s.matrix)
+-                    f << "        ivec2 offset=gxIndirectOffset("
+-                      << indirect_sample_glsl(s, "indirectSample" + std::to_string(unsigned(s.lookup)))
+-                      << ",uGxIndirectRows[" << (s.matrix - 1) * 2 << "],uGxIndirectRows[" << (s.matrix - 1) * 2 + 1
+-                      << "]," << indirect_bias_glsl(s) << ");\n";
+-                else f << "        ivec2 offset=ivec2(0);\n";
+-                f << "        ivec2 fixedUV=((" << indirect_wrap_glsl(s, "base") << "+offset)<<8)>>8;\n";
++                f << "        ivec2 offset=" << indirect_offset_call_glsl(s, "base") << ";\n";
++                f << "        ivec2 fixedUV=((" << indirect_wrap_glsl(s, "base") << "+offset"
++                  << (s.feedback ? "+gxChain" : "") << ")<<8)>>8;\n";
++                if (s.chained) f << "        gxChain=fixedUV;\n";
+                 uv = "vec2(fixedUV)/(128.0*uGxImageSize[" + std::to_string(i) + "])";
+             } else uv = uv_of(stage.texture_coord) + "*uGxCoordinateScale[" + std::to_string(i) + "]";
++        }
++        if (use.texture || z_lookup) {
+             auto sampled = sample(stage.texture_map, uv);
+             if (indirect_coordinate(s) && s.lod_unmodified) {
+                 const auto unmodified = uv_of(stage.texture_coord) + "*uGxCoordinateScale[" + std::to_string(i) + "]";
+diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
+index 25c4e8f..eb9ec6c 100644
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -823,8 +823,11 @@ struct GlesDirect::Impl {
+         for (unsigned i = 0; i < 16; ++i) {
+             const bool sampled = i < plan.tev.stage_count && tev_stage_samples(plan.tev, i);
+             const auto& stage = plan.tev.stages[i];
+-            textures[n++] = sampled ? 1u | (stage.texture_map << 1) | (stage.texture_coord << 4) : 0;
+-            if (sampled) coordinates |= 1u << stage.texture_coord;
++            const bool chained = plan.indirect.stages[i].chained;
++            textures[n++] = sampled   ? 1u | (stage.texture_map << 1) | (stage.texture_coord << 4)
++                            : chained ? 2u | (stage.texture_coord << 4)
++                                      : 0;
++            if (sampled || chained) coordinates |= 1u << stage.texture_coord;
+         }
+         for (unsigned i = 0; i < 4; ++i) {
+             const auto& lookup = plan.indirect.lookups[i];
+@@ -1304,7 +1307,7 @@ struct GlesDirect::Impl {
+     }
+     // Batched positions are in eye space, so the program may read no object-space input.
+     static bool batchable(const DirectProgram& p) {
+-        return p.fast && !p.transform.latched_normal && !transform_reads_object_space(p.transform);
++        return p.fast && !p.transform.latched() && !transform_reads_object_space(p.transform);
+     }
+     template <class Match> Program* find_program(std::uint64_t hash, Match matches) const {
+         const auto range = program_index.equal_range(hash);
+@@ -3711,8 +3714,8 @@ struct GlesDirect::Impl {
+             }
+             last_state = {true, state.bp_revision(), state.xf_register_revision(), segment, &p, planned_index, cmpr};
+         }
+-        if (p.plan->transform.latched_normal) resolve_latch();
+-        const std::uint64_t latch_used = p.plan->transform.latched_normal ? latch_revision + 1 : 0;
++        if (p.plan->transform.latched()) resolve_latch();
++        const std::uint64_t latch_used = p.plan->transform.latched() ? latch_revision + 1 : 0;
+         const bool full = format.matrices;
+         const bool uniform_current = last_uniform.valid && last_uniform.memory == state.xf_memory_revision() &&
+                                      last_uniform.registers == state.xf_register_revision() &&
+diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
+index 38f1868..4504edc 100644
+--- a/src/gx/gles/renderer.cpp
++++ b/src/gx/gles/renderer.cpp
+@@ -1,5 +1,6 @@
+ #include "starlet/gx/gles/renderer.hpp"
+ #include "starlet/gx/efb_format.hpp"
++#include "starlet/gx/fast_shader.hpp"
+ #include "starlet/gx/sync_stats.hpp"
+ #include "trace/recorder.hpp"
+ #include "gl_util.hpp"
+@@ -379,7 +380,7 @@ struct GlesRenderer::Impl {
+     GLint copy_geometry = -1, copy_filter = -1, present_source = -1, present_destination = -1;
+     // Fast shading keeps XFB copies in RGB, without the YUYV encode and VI decode passes.
+     GLuint copy_rgb_program = 0, present_rgb_program = 0, copy_rgb_taps_program = 0;
+-    GLint copy_rgb_taps = -1;
++    GLint copy_rgb_taps = -1, present_rgb_bottom_up = -1;
+     GLint copy_rgb_geometry = -1, copy_rgb_filter = -1;
+     bool rgb_xfb() const { return direct && limits.direct.shading == DirectShading::fast; }
+     std::array<GLint, 16> clear_colors{};
+@@ -560,8 +561,62 @@ struct GlesRenderer::Impl {
+         GLuint texture;
+         int width, height;
+         GLuint framebuffer = 0;
++        // The texture is a former EFB colour texture; the framebuffer still has the one before it.
++        bool bottom_up = false;
+     };
+     std::vector<Xfb> xfbs;
++    // A display copy of the whole EFB that clears all of its colour can take the EFB's texture and give it the old
++    // one, which the clear overwrites: no pass, no reload. The vertical filter is left out.
++    bool swap_display = std::getenv("STARLET_GX_COPY_DISPLAY") == nullptr;
++    bool swaps(const DisplayCopy& p) const {
++        const auto& c = p.clear;
++        return swap_display && rgb_xfb() && c && c->color_write && !masks_channels(*c, c->alpha_write) && !p.x &&
++               !p.y && p.width == render_width && p.height == render_height && !offscreen_attached &&
++               std::all_of(c->tile.begin(), c->tile.end(), [&](const auto& t) { return t == c->tile[0]; });
++    }
++    GLuint display_spare = 0;
++    GLuint color_texture() const {
++        GLuint texture = 0;
++        glGenTextures(1, &texture);
++        glActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_width, render_height);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        return texture;
++    }
++    // Whether the presentation thread may still read it. One shown before the last frame it finished is free once the
++    // GPU has read that frame's, which the queued work then waits for.
++    bool showing(GLuint texture) {
++        auto& p = presentation;
++        if (!p.running) return false;
++        std::lock_guard<std::mutex> lock(p.mutex);
++        if (p.shown == texture) return true;
++        if (p.read) glWaitSync(p.read, 0, GL_TIMEOUT_IGNORED);
++        return false;
++    }
++    void take_efb(Xfb& xfb, const EfbClear& clear) {
++        settle_clear();
++        if (clear.depth_write) {
++            constexpr GLenum attachment = GL_DEPTH_ATTACHMENT;
++            render_pass.bind(GL_FRAMEBUFFER, framebuffer);
++            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
++            ++stats.invalidations;
++        }
++        render_pass.end();
++        // The presentation may still show the old texture; another one spares the wait.
++        GLuint next = xfb.texture;
++        if (showing(next)) {
++            std::swap(next, display_spare);
++            if (!next) next = color_texture();
++        }
++        release_shown(next);
++        xfb.texture = color;
++        xfb.bottom_up = true;
++        color = next;
++        attach_color();
++        render_pass.bind(GL_FRAMEBUFFER, framebuffer);
++    }
+     struct Presented {
+         const std::uint8_t* data;
+         std::uint64_t copies;
+@@ -1064,6 +1119,7 @@ void main(){
+             GLuint texture = 0;
+             GLsync written = nullptr;
+             bool rgb = false;
++            bool bottom_up = false; // an EFB colour texture handed over as it is, not a copy with its rows flipped
+             int source_width = 0, source_height = 0, left = 0, bottom = 0, width = 0, height = 0;
+         };
+         std::thread thread;
+@@ -1174,7 +1230,8 @@ void main(){
+     void draw_presented(const Presentation::Frame& f) const {
+         glViewport(f.left, f.bottom, f.width, f.height);
+         glUseProgram(f.rgb ? present_rgb_program : present_program);
+-        if (!f.rgb) {
++        if (f.rgb) glUniform1f(present_rgb_bottom_up, f.bottom_up ? 1.0f : 0.0f);
++        else {
+             glUniform4i(present_source, f.source_width, f.source_height, 0, 0);
+             glUniform4i(present_destination, f.left, f.bottom, f.width, f.height);
+         }
+@@ -1375,6 +1432,7 @@ void main(){
+         glDeleteFramebuffers(3, bloom.framebuffers);
+         glDeleteTextures(3, bloom.textures);
+         if (bloom.scene) glDeleteTextures(1, &bloom.scene);
++        if (display_spare) glDeleteTextures(1, &display_spare);
+         if (offscreen_color) glDeleteTextures(1, &offscreen_color);
+         if (offscreen_depth) glDeleteTextures(1, &offscreen_depth);
+         for (const auto& x : xfbs) {
+@@ -1526,6 +1584,8 @@ void main(){
+         for (GLint i = 0; i < extensions; ++i) {
+             const auto* name = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, i));
+             if (name && !std::strcmp(name, "GL_EXT_shader_framebuffer_fetch")) fetch = FramebufferFetch::ext;
++            if (name && !std::strcmp(name, "GL_ARM_shader_framebuffer_fetch_depth_stencil"))
++                set_depth_fetch_supported(true);
+             if (name && !std::strcmp(name, "GL_ARM_shader_framebuffer_fetch") && fetch == FramebufferFetch::none)
+                 fetch = FramebufferFetch::arm;
+         }
+@@ -1539,9 +1599,7 @@ void main(){
+             unsigned(std::clamp(std::min(draw_buffers, attachments), GLint(merged_targets), GLint(strip_targets)));
+         glGenFramebuffers(1, &framebuffer);
+         render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+-        glGenTextures(1, &color);
+-        glBindTexture(GL_TEXTURE_2D, color);
+-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_width, render_height);
++        color = color_texture();
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+         glGenTextures(1, &depth);
+         glBindTexture(GL_TEXTURE_2D, depth);
+@@ -1761,7 +1819,7 @@ void main(){
+         GLint color = -1, threshold = -1;
+     } alpha_fill;
+     void fill_by_alpha_gl(const EfbAlphaFill&);
+-    void copy_display_gl(const DisplayCopy&, std::uint8_t* destination);
++    void copy_display_gl(const DisplayCopy&, std::uint8_t* destination, bool in_bloom);
+     void present_gl(const FramebufferView&, int width, int height, bool black);
+     // Packs D24 depth as RGB8, in rendered pixels; with_color writes the colour to a second target.
+     void pack_efb(GLuint target, int x, int y, int width, int height, int scale = 1, bool with_color = false,
+@@ -1996,8 +2054,9 @@ void main(){
+         // As a nearest blit, with rows flipped. The interpolated coordinate avoids per-pixel integer work.
+         GlesDrawPipeline pipeline;
+         pipeline.vertex =
+-            "#version 310 es\nout highp vec2 vSource;\nvoid main(){vec2 "
+-            "p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);vSource=vec2(p.x,1.0-p.y);}";
++            "#version 310 es\nuniform highp float uBottomUp;\nout highp vec2 vSource;\nvoid main(){vec2 "
++            "p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);"
++            "vSource=vec2(p.x,mix(1.0-p.y,p.y,uBottomUp));}";
+         pipeline.fragment = R"GLSL(#version 310 es
+ precision mediump float;
+ uniform mediump sampler2D uImage;
+@@ -2038,6 +2097,7 @@ void main(){
+         copy_rgb_filter = glGetUniformLocation(copy_rgb_program, "uFilter");
+         glUseProgram(present_rgb_program);
+         glUniform1i(glGetUniformLocation(present_rgb_program, "uImage"), 0);
++        present_rgb_bottom_up = glGetUniformLocation(present_rgb_program, "uBottomUp");
+         gl_check("native RGB display-copy/presentation shader");
+     }
+     // Copies the colour without quantizing channels to 4, 5 or 6 bits.
+@@ -2100,18 +2160,19 @@ void main(){
+     // In both targets for a split copy.
+     bool clear_matches(const TextureCopy& p) const {
+         const auto& c = *p.clear;
++        const int width = p.clear_width ? p.clear_width : p.width;
+         const auto same = [](const RasterRect& a, int x, int y, int width, int height) {
+             return a.x == x && a.y == y && a.width == width && a.height == height;
+         };
+         if (c.rgba6 != p.rgba6 || c.depth > 0xffffff) return false;
+         if (p.strip)
+             return same(c.rectangle, 0, 0, 0, 0) &&
+-                   same(c.strip_rectangle, p.x, EfbLayout::rows - p.y - p.height, p.width, p.height);
++                   same(c.strip_rectangle, p.x, EfbLayout::rows - p.y - p.height, width, p.height);
+         if (!p.split)
+-            return same(c.rectangle, p.x, efb_height - p.y - p.height, p.width, p.height) && !c.strip_rectangle.height;
++            return same(c.rectangle, p.x, efb_height - p.y - p.height, width, p.height) && !c.strip_rectangle.height;
+         const int below = p.y + p.height - efb_height;
+-        return same(c.rectangle, p.x, 0, p.width, efb_height - p.y) &&
+-               same(c.strip_rectangle, p.x, efb_strip_height - below, p.width, below);
++        return same(c.rectangle, p.x, 0, width, efb_height - p.y) &&
++               same(c.strip_rectangle, p.x, efb_strip_height - below, width, below);
+     }
+     // An attachment the clear rewrites and the copy does not read need not be stored when the pass ends.
+     void invalidate_cleared(const TextureCopy& p) {
+@@ -3460,9 +3521,9 @@ void GlesRenderer::copy_display(const DisplayCopy& p, std::uint8_t* destination,
+     else if (g.copy_serials.size() == 8) g.copy_serials.pop_front();
+     g.copy_serials.emplace_back(destination, serial);
+     sync_stats::Context ctx("gl: display copy");
+-    g.execute([&g, p, destination] { g.copy_display_gl(p, destination); }, false);
++    g.execute([&g, p, destination, in_bloom = g.bloom_open] { g.copy_display_gl(p, destination, in_bloom); }, false);
+ }
+-void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* destination) {
++void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* destination, bool in_bloom) {
+     auto& g = *this;
+     try {
+         g.reinterpret_format(p.rgba6);
+@@ -3494,8 +3555,19 @@ void GlesRenderer::Impl::copy_display_gl(const DisplayCopy& p, std::uint8_t* des
+                 g.xfbs.push_back(created);
+                 xfb = g.xfbs.end() - 1;
+             }
++            if (!in_bloom && g.swaps(p)) {
++                g.take_efb(*xfb, *p.clear);
++                g.clear_efb_gl(*p.clear);
++                ++g.stats.display_copies;
++                gl_check("EFB handed over as the display copy");
++                return;
++            }
+             g.release_shown(xfb->texture);
+             render_pass.bind(GL_FRAMEBUFFER, xfb->framebuffer);
++            if (xfb->bottom_up) {
++                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, xfb->texture, 0);
++                xfb->bottom_up = false;
++            }
+         } else {
+             if (xfb != g.xfbs.end()) {
+                 glDeleteFramebuffers(1, &xfb->framebuffer);
+@@ -3858,6 +3930,7 @@ bool GlesRenderer::resident_in(const void* data, std::size_t bytes) const {
+     const auto* direct = impl_->shared_direct.load(std::memory_order_acquire);
+     return direct && direct->resident_in(data, bytes);
+ }
++void GlesRenderer::present_again() { impl_->presented.reset(); }
+ bool GlesRenderer::present_framebuffer(const FramebufferView& f, int width, int height, bool black) {
+     STARLET_GX_TRACE_RENDERER(present_framebuffer, [&](trace::Encoder& e) {
+         const bool shown = !black && f.bytes.data;
+@@ -3924,6 +3997,7 @@ void GlesRenderer::Impl::present_gl(const FramebufferView& f, int width, int hei
+             });
+             shown.rgb = rgb && xfb != g.xfbs.end();
+             shown.texture = xfb != g.xfbs.end() ? xfb->texture : g.copy_texture;
++            shown.bottom_up = xfb != g.xfbs.end() && xfb->bottom_up;
+             if (xfb == g.xfbs.end()) g.release_shown(g.copy_texture);
+             glBindTexture(GL_TEXTURE_2D, shown.texture);
+             if (xfb == g.xfbs.end()) {
+diff --git a/src/gx/indirect.cpp b/src/gx/indirect.cpp
+index 0644927..0f0ef70 100644
+--- a/src/gx/indirect.cpp
++++ b/src/gx/indirect.cpp
+@@ -22,19 +22,27 @@ IndirectCapture capture_indirect(const State& state, const TevPipeline& tev) {
+         if (!(word & ~0x7fu)) continue;
+         const unsigned lookup = word & 3, wrap_s = (word >> 13) & 7, wrap_t = (word >> 16) & 7;
+         unsigned matrix = (word >> 9) & 15;
+-        if ((word & ~0xffe7fu) || matrix > 3 || wrap_s == 7 || wrap_t == 7)
+-            return fail("indirect mapping requires static matrices without feedback or bump alpha");
++        if ((word & ~0x1ffe7fu) || !indirect_matrix_valid(matrix) || wrap_s == 7 || wrap_t == 7)
++            return fail("indirect mapping requires a valid matrix without bump alpha");
+         // Undefined on the console.
+         if (lookup >= count) matrix = 0;
+-        if (!tev_stage_samples(tev, i) || (!matrix && !wrap_s && !wrap_t)) continue;
++        const bool feedback = i && (word & (1u << 20));
++        if (!matrix && !wrap_s && !wrap_t && !feedback) continue;
+         result->stages[i] = {static_cast<std::uint8_t>(matrix ? lookup : 0),
+                              static_cast<std::uint8_t>(matrix),
+                              static_cast<std::uint8_t>(matrix ? (word >> 4) & 7 : 0),
+                              static_cast<std::uint8_t>(wrap_s),
+                              static_cast<std::uint8_t>(wrap_t),
+                              static_cast<std::uint8_t>(matrix ? (word >> 2) & 3 : 0),
+-                             static_cast<std::uint8_t>((word >> 19) & 1)};
+-        if (matrix) result->lookup_mask |= 1u << lookup;
++                             static_cast<std::uint8_t>((word >> 19) & 1),
++                             static_cast<std::uint8_t>(feedback)};
++    }
++    // Only a sampled coordinate matters, and those it adds.
++    for (unsigned i = tev.stage_count; i--;) {
++        auto& stage = result->stages[i];
++        if (!tev_stage_samples(tev, i) && !stage.chained) stage = {};
++        if (stage.feedback) result->stages[i - 1].chained = 1;
++        if (stage.matrix) result->lookup_mask |= 1u << stage.lookup;
+     }
+     for (unsigned i = 0; i < count; ++i) {
+         const auto order = state.bp(0x27) >> (i * 6);
+@@ -104,6 +112,17 @@ std::string indirect_bias_glsl(const IndirectStage& stage) {
+            "," + std::to_string((stage.bias & 4) ? bias : 0) + ")";
+ }
+ 
++std::string indirect_offset_call_glsl(const IndirectStage& stage, const std::string& base) {
++    if (!stage.matrix) return "ivec2(0)";
++    const auto sample = indirect_sample_glsl(stage, "indirectSample" + std::to_string(unsigned(stage.lookup)));
++    const unsigned row = ((stage.matrix & 3) - 1) * 2;
++    const auto rows = ",uGxIndirectRows[" + std::to_string(row) + "],uGxIndirectRows[" + std::to_string(row + 1) + "]";
++    if (stage.matrix <= 3) return "gxIndirectOffset(" + sample + rows + "," + indirect_bias_glsl(stage) + ")";
++    const bool t = stage.matrix >= 8;
++    return "gxIndirectDynamic(" + base + ",((" + sample + ")" + (t ? ".b" : ".a") + "-" + indirect_bias_glsl(stage) +
++           (t ? ".y" : ".x") + ")" + rows + ")";
++}
++
+ const char* indirect_offset_glsl() {
+     return R"(
+ int gxIndirectRow(ivec3 value, ivec4 row) {
+@@ -116,6 +135,11 @@ ivec2 gxIndirectOffset(ivec4 sampleValue, ivec4 rowS, ivec4 rowT, ivec3 bias) {
+     ivec3 value = sampleValue.abg - bias;
+     return ivec2(gxIndirectRow(value,rowS), gxIndirectRow(value,rowT));
+ }
++ivec2 gxIndirectDynamic(ivec2 base, int factor, ivec4 rowS, ivec4 rowT) {
++    ivec2 value = (base*factor) >> 8;
++    value = rowS.w < 0 ? value >> (-rowS.w) : (rowS.w < 24 ? value << rowS.w : ivec2(0));
++    return (value << 8) >> 8;
++}
+ )";
+ }
+ } // namespace starlet::gx
+diff --git a/src/gx/texture_copy.cpp b/src/gx/texture_copy.cpp
+index 3bfcfdb..ac772a7 100644
+--- a/src/gx/texture_copy.cpp
++++ b/src/gx/texture_copy.cpp
+@@ -84,15 +84,23 @@ TextureCopy plan_texture_copy(const State& state, TextureCopyRegisters r, bool c
+     }
+     // Copies seen there do not depend on the filter.
+     if (p.strip) p.filter = {{0, 64, 0}};
++    // A stride below the row width: each tile row overwrites the end of the one before, so memory keeps the first
++    // stride bytes of each. FFCC's fur setup clears the EFB this way. The clear still covers the whole rectangle.
++    const int cleared_width = p.clear_width = p.width;
++    {
++        const std::size_t tile_bytes = p.format == 6 ? 64u : 32u, tile_width = copy_tile_width(p.format);
++        const std::size_t held = p.stride / tile_bytes * tile_width;
++        if (held && held < std::size_t(p.destination_width())) p.width = int(held) * (p.half_scale ? 2 : 1);
++    }
+     texture_copy_bytes(p);
+     if (clear && p.strip) {
+         p.clear = plan_copy_clear(state, {});
+-        p.clear->strip_rectangle = {p.x, p.efb.rows - p.y - p.height, p.width, p.height};
++        p.clear->strip_rectangle = {p.x, p.efb.rows - p.y - p.height, cleared_width, p.height};
+     } else if (clear && p.split) {
+         const int below = p.y + p.height - p.efb.height;
+-        p.clear = plan_copy_clear(state, {p.x, 0, p.width, p.efb.height - p.y});
+-        p.clear->strip_rectangle = {p.x, p.efb.strip_height() - below, p.width, below};
+-    } else if (clear) p.clear = plan_copy_clear(state, {p.x, p.efb.height - p.y - p.height, p.width, p.height});
++        p.clear = plan_copy_clear(state, {p.x, 0, cleared_width, p.efb.height - p.y});
++        p.clear->strip_rectangle = {p.x, p.efb.strip_height() - below, cleared_width, below};
++    } else if (clear) p.clear = plan_copy_clear(state, {p.x, p.efb.height - p.y - p.height, cleared_width, p.height});
+     return p;
+ }
+ std::pair<int, int> texture_copy_filter_rows(const TextureCopy& p) {
+diff --git a/src/gx/transform.cpp b/src/gx/transform.cpp
+index 2da2ba5..b8819a6 100644
+--- a/src/gx/transform.cpp
++++ b/src/gx/transform.cpp
+@@ -72,7 +72,8 @@ TransformStatus validate(const TransformPipeline& p) {
+             if (t.emboss_source >= i || p.texgens[t.emboss_source].type != 0)
+                 return fail(TransformError::unsupported_state,
+                             "emboss texgen needs an earlier regular texgen as its source");
+-            if (p.normal_components != 9) return fail(TransformError::missing_input, "emboss texgen requires NBT");
++            if (p.normal_components != 9 && !p.latched_tangents)
++                return fail(TransformError::missing_input, "emboss texgen requires NBT");
+             continue;
+         }
+         if (t.type > 3) return fail(TransformError::unsupported_state, "reserved texgen type");
+@@ -87,7 +88,7 @@ TransformStatus validate(const TransformPipeline& p) {
+             const unsigned row = t.source_row;
+             if (row == 1 && !p.normal_components)
+                 return fail(TransformError::missing_input, "normal texgen requires a normal attribute");
+-            if ((row == 3 || row == 4) && p.normal_components != 9)
++            if ((row == 3 || row == 4) && p.normal_components != 9 && !p.latched_tangents)
+                 return fail(TransformError::missing_input, "binormal/tangent texgen requires NBT");
+             if (row >= 5 && row <= 12) {
+                 // As in Dolphin; hardware unverified.
+@@ -187,9 +188,10 @@ TransformEvaluation evaluate_prepared(const TransformPipeline& p, const Transfor
+     }
+     const TransformVector source{v.position[0], v.position[1], v.position[2], 1};
+     std::array<float, 9> latched{};
+-    if (p.latched_normal)
+-        for (unsigned k = 0; k < 9; ++k) latched[k] = u.latched_normal[k / 3][k % 3];
+-    const auto& vn = p.latched_normal ? latched : v.normal;
++    if (p.latched())
++        for (unsigned k = 0; k < 9; ++k)
++            latched[k] = p.latched_tangents && k < 3 ? v.normal[k] : u.latched_normal[k / 3][k % 3];
++    const auto& vn = p.latched() ? latched : v.normal;
+     auto& o = r.output;
+     for (unsigned k = 0; k < 3; ++k) o.eye_position[k] = dot(u.position[row + k], source);
+     if (transform_normal) {
+@@ -388,6 +390,13 @@ TransformStatus capture_transform_pipeline(const State& s, const VertexLayout& l
+             p.latched_normal = true;
+         }
+     }
++    // FFCC's opening asks for a tangent that its vertices lack.
++    if (p.normal_components == 3 && !p.latched_normal) {
++        p.latched_tangents = uses_emboss(p);
++        for (unsigned i = 0; i < p.texgen_count; ++i)
++            p.latched_tangents |=
++                p.texgens[i].type == 0 && (p.texgens[i].source_row == 3 || p.texgens[i].source_row == 4);
++    }
+     return validate(p);
+ }
+ 
+@@ -687,7 +696,7 @@ TransformShader generate_transform_glsl(const TransformPipeline& p, TransformAri
+              static_cast<std::uint8_t>(batched),
+              affine,
+              static_cast<std::uint8_t>(compact),
+-             static_cast<std::uint8_t>(p.latched_normal),
++             static_cast<std::uint8_t>(p.latched_normal | p.latched_tangents << 1),
+              static_cast<std::uint8_t>(instanced)};
+     if (batched && instanced) {
+         r.status = fail(TransformError::unsupported_state, "a transform is batched or instanced");
+@@ -820,8 +829,9 @@ void main() {
+         g << "    gx_eye = vec3(dot(u_matrix[pn],position),dot(u_matrix[pn+1],position),dot(u_matrix[pn+2],position));\n";
+     }
+     if (!batched) {
+-        if (p.latched_normal)
+-            g << "    vec3 normalIn = u_latched_normal[0].xyz;\n    vec3 binormalIn = u_latched_normal[1].xyz;\n"
++        if (p.latched())
++            g << "    vec3 normalIn = " << (p.latched_tangents ? "a_normal" : "u_latched_normal[0].xyz")
++              << ";\n    vec3 binormalIn = u_latched_normal[1].xyz;\n"
+                  "    vec3 tangentIn = u_latched_normal[2].xyz;\n";
+         else g << "    vec3 normalIn = a_normal;\n    vec3 binormalIn = a_binormal;\n    vec3 tangentIn = a_tangent;\n";
+     }
+diff --git a/tests/dsp/ax_tests.cpp b/tests/dsp/ax_tests.cpp
+index 9a9069c..c5a327f 100644
+--- a/tests/dsp/ax_tests.cpp
++++ b/tests/dsp/ax_tests.cpp
+@@ -28,7 +28,7 @@ struct FakeHost : Host {
+     std::vector<std::uint8_t> mem2;
+     std::vector<std::uint8_t> aram_bytes = std::vector<std::uint8_t>(kAramBytes);
+     Mails mails;
+-    std::mutex mails_mutex; // the Wii AX model's render thread sends mails too
++    std::mutex mails_mutex; // the render threads send mails too
+     std::vector<std::string> lines;
+ 
+     void send_mail(std::uint32_t mail, bool interrupt) override {
+@@ -90,9 +90,15 @@ void coefficients() {
+     check(microcode_hash(bytes, sizeof bytes) == 0x497DE88Eu, "coef ROM: equals Dolphin's dsp_coef.bin");
+ }
+ 
++Options inline_options(bool render_inline = true) {
++    Options options;
++    options.render_inline = render_inline;
++    return options;
++}
++
+ void protocol() {
+     FakeHost host;
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, inline_options());
+     check(m && std::string(m->name()) == "AX", "ax: the AX hash selects the model");
+     m->start();
+     check(host.take() == Mails{{0xDCD10000u, true}}, "ax: boots with DCD10000");
+@@ -111,10 +117,20 @@ void protocol() {
+     m->mail(0xBABE0004u);
+     m->mail(0x00001000u);
+     check(host.take().empty() && host.lines.empty(), "ax: a stopped microcode ignores mails");
++    // AXQuit: CDD10002 after a list ends the microcode without an answer of its own.
++    auto quit = create_microcode(kAxCrystalChroniclesHash, host, inline_options());
++    quit->start();
++    host.put16(0x1000, 0xF);
++    quit->mail(0xBABE0002u);
++    quit->mail(0x00001000u);
++    check(!quit->returned_to_boot_rom(), "ax: a list does not end the microcode");
++    host.take();
++    quit->mail(0xCDD10002u);
++    check(quit->returned_to_boot_rom() && host.take().empty() && host.lines.empty(), "ax: resume 2 is the boot ROM");
+ }
+ 
+ // One PCM16 voice from ARAM through resampling, ramp, low-pass, aux A, compressor and output.
+-void workload() {
++void workload(bool render_inline) {
+     FakeHost host;
+     std::uint32_t state = 0x2468;
+     for (std::uint32_t i = 0; i < 0x10000; ++i) {
+@@ -176,7 +192,7 @@ void workload() {
+                                    0xF};
+     for (std::uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i) host.put16(list + i * 2, words[i]);
+ 
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, inline_options(render_inline));
+     m->start();
+     for (int frame = 0; frame < 8; ++frame) {
+         m->mail(0xBABE0000u | static_cast<std::uint32_t>(sizeof words));
+@@ -253,7 +269,7 @@ void mixing() {
+                                    0xF};
+     for (std::uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i) host.put16(list + i * 2, words[i]);
+ 
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, inline_options());
+     m->start();
+     m->mail(0xBABE0000u | static_cast<std::uint32_t>(sizeof words));
+     m->mail(list);
+@@ -264,7 +280,7 @@ void mixing() {
+ }
+ 
+ // Short enough to cross frame headers and reload the loop context several times in eight frames.
+-void adpcm_loop() {
++void adpcm_loop(bool render_inline) {
+     FakeHost host;
+     std::uint32_t state = 0x1357;
+     for (std::uint32_t i = 0; i < 0x2000; ++i) {
+@@ -308,7 +324,7 @@ void adpcm_loop() {
+                                    0xF};
+     for (std::uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i) host.put16(list + i * 2, words[i]);
+ 
+-    auto m = create_microcode(kAxHash, host);
++    auto m = create_microcode(kAxHash, host, inline_options(render_inline));
+     m->start();
+     std::uint32_t loops = 0, last = 0;
+     for (int frame = 0; frame < 8; ++frame) {
+@@ -326,12 +342,6 @@ void adpcm_loop() {
+     check(got == expected && host.lines.empty(), "ax adpcm: a looping ADPCM voice renders as before");
+ }
+ 
+-Options inline_options() {
+-    Options options;
+-    options.render_inline = true;
+-    return options;
+-}
+-
+ void wii_protocol() {
+     FakeHost host;
+     auto m = create_microcode(kAxWiiHash, host, inline_options());
+@@ -550,9 +560,11 @@ void wii_compressor() {
+ int main() {
+     coefficients();
+     protocol();
+-    workload();
++    workload(true);
++    workload(false);
+     mixing();
+-    adpcm_loop();
++    adpcm_loop(true);
++    adpcm_loop(false);
+     wii_protocol();
+     wii_voices();
+     wii_mix(true);
+diff --git a/tests/gx/draw_tests.cpp b/tests/gx/draw_tests.cpp
+index 03d0da0..d2c7bab 100644
+--- a/tests/gx/draw_tests.cpp
++++ b/tests/gx/draw_tests.cpp
+@@ -323,10 +323,12 @@ void inactive_indirect_inputs() {
+                   planned.pipeline.vertex == reference.pipeline.vertex,
+               "inactive format, lookup and bias preserve direct shader identity");
+     }
+-    for (unsigned effect : {128u, 256u, 1u << 20}) {
++    for (unsigned effect : {128u, 256u}) {
+         f.bp(0x10, 0x70 | effect);
+-        check(!f.capture(), "matrix-off does not bypass active unsupported feedback or bump alpha");
++        check(!f.capture(), "matrix-off does not bypass active bump alpha");
+     }
++    f.bp(0x10, 0x70 | 1u << 20);
++    check(!packet(f.capture()).indirect->stages[0].feedback, "the first stage has no coordinate to add");
+     f.bp(0x10, 0x7c | 1u << 19);
+     {
+         const auto captured = f.capture();
+@@ -399,10 +401,57 @@ void indirect_formats_and_lod() {
+               plain_gpu.fragment.find("textureGrad") == std::string::npos &&
+               plain_gpu.fragment.find("indirectSample0&ivec4(31)") != std::string::npos,
+           "5-bit offsets with derived LOD");
+-    for (unsigned effect : {128u, 256u, 1u << 20}) {
++    for (unsigned effect : {128u, 256u}) {
+         f.bp(0x10, 0x0da208 | effect);
+-        check(!f.capture(), "bump alpha and feedback stay unsupported");
++        check(!f.capture(), "bump alpha stays unsupported");
+     }
++    for (unsigned matrix : {4u, 8u, 12u, 15u}) {
++        f.bp(0x10, matrix << 9);
++        check(!f.capture(), "a dynamic matrix needs a scale");
++    }
++}
++
++// GXSetTevIndBumpST: S and T matrices on two untextured stages, then a stage that adds their sum. FFCC's water.
++void chained_dynamic_offsets() {
++    Fixture f;
++    f.bp(0, 0x10812);                                  // Three stages, one lookup.
++    f.bp(0x10, 5u << 9 | 3u << 4 | 6u << 13 | 6u << 16);             // S matrix, wrap to zero.
++    f.bp(0x11, 9u << 9 | 3u << 4 | 6u << 13 | 6u << 16 | 1u << 20);  // T matrix, adds stage 0.
++    f.bp(0x12, 1u << 20);
++    f.bp(0x27, 1);
++    f.bp(6, 0xc00010);
++    f.bp(7, 0x808000);
++    f.bp(8, 0x400000);
++    f.bp(0x28, 1 | 1u << 3 | 0 << 6 | 7u << 7 | (1u | 0u << 3 | 7u << 7) << 12); // Both without a texture.
++    f.bp(0x29, 3 | 1u << 3 | 1u << 6 | 7u << 7);
++    f.bp(0x81, 0);
++    f.bp(0x85, 0);
++    f.bp(0x89, 0x100c07);
++    f.bp(0x95, 0x8000 >> 5);
++    f.bp(0xc0, 0x08ffff); // PASSCLR-like: no texture input.
++    f.bp(0xc1, 0x08fff0);
++    f.bp(0xc2, 0x08ffff);
++    f.bp(0xc3, 0x08fff0);
++    f.bp(0xc4, 0x088fff); // The third stage takes TEXC.
++    f.bp(0xc5, 0x08fff0);
++    const auto captured = f.capture();
++    const auto& draw = packet(captured);
++    const auto& s = draw.indirect->stages;
++    check(draw.indirect->lookup_mask == 1 && s[0].matrix == 5 && s[0].chained && !s[0].feedback && s[1].matrix == 9 &&
++              s[1].chained && s[1].feedback && s[2].feedback && !s[2].chained && !s[2].matrix,
++          "untextured stages feed the sampled one");
++    const auto plan = plan_gles_draw(draw);
++    const auto& exact = pipeline(plan).fragment;
++    check(exact.find("offset0=gxIndirectDynamic(base0,((indirectSample0).a-ivec3(128,128,0).x)") != std::string::npos &&
++              exact.find("offset1=gxIndirectDynamic(base1,((indirectSample0).b-ivec3(128,128,0).y)") != std::string::npos &&
++              exact.find("fixed2=(base2+offset2+fixed1)") != std::string::npos &&
++              exact.find("samples[0]=gxQuantize(") == std::string::npos,
++          "the exact shader chains the coordinates");
++    f.bp(0x12, 0);
++    const auto alone = f.capture();
++    check(!packet(alone).indirect->lookup_mask && !packet(alone).indirect->stages[0].matrix &&
++              pipeline(plan_gles_draw(packet(alone))).key != pipeline(plan).key,
++          "a coordinate nobody samples is dropped");
+ }
+ 
+ void fast_indirect_offsets() {
+@@ -514,7 +563,7 @@ void indirect_lookup_and_offsets() {
+     f.bp(0, 0x50012);
+     check(!f.capture(), "more than four indirect lookups rejected");
+     f.bp(0, 0x10012);
+-    for (const auto extra : {128u, 256u, 7u << 13, 7u << 16, 1u << 20}) {
++    for (const auto extra : {128u, 256u, 7u << 13, 7u << 16}) {
+         f.bp(0x10, 0x270 | extra);
+         check(!f.capture(), "unimplemented indirect effects fail explicitly");
+     }
+@@ -526,7 +575,9 @@ void indirect_lookup_and_offsets() {
+                   std::string::npos,
+           "indirect wrap modes apply to the regular coordinate");
+     f.bp(0x10, 0xa70);
+-    check(!f.capture(), "dynamic matrices remain explicit");
++    check(packet(f.capture()).indirect->stages[0].matrix == 5, "dynamic matrices keep their code");
++    f.bp(0x10, 0x870);
++    check(!f.capture(), "matrix codes without a scale are rejected");
+     f.bp(0x10, 0x670);
+     const auto matrix2 = f.capture();
+     pipeline(plan_gles_draw(packet(matrix2)));
+@@ -1174,6 +1225,7 @@ int main(int argc, char** argv) {
+         perspective_integration();
+         inactive_indirect_inputs();
+         indirect_formats_and_lod();
++        chained_dynamic_offsets();
+         fast_indirect_offsets();
+         indirect_lookup_and_offsets();
+         rgb8_full_replacement();
+diff --git a/tests/gx/transform_tests.cpp b/tests/gx/transform_tests.cpp
+index 2f7e10b..22fe5f8 100644
+--- a/tests/gx/transform_tests.cpp
++++ b/tests/gx/transform_tests.cpp
+@@ -388,6 +388,25 @@ void latched_normals() {
+     ok(shader.status);
+     require(shader.source.find("vec3 normalIn = u_latched_normal[0].xyz;") != std::string::npos,
+             "latched GLSL reads the uniform");
++    // A tangent texgen on vertices with a normal alone, as in FFCC's opening.
++    {
++        Fixture tangent(true, 3, 255);
++        tangent.xf(0x103f, 1);
++        tangent.xf(0x1040, 4u << 7 | 4); // ABC1 input from the tangent row.
++        auto tv = vertex();
++        const auto tangent_vertices = tangent.vertices({tv});
++        require(bool(tangent_vertices), tangent_vertices.message.c_str());
++        TransformPipeline t;
++        auto layout = tangent_vertices.snapshot->layout();
++        layout.normal.components = 3;
++        ok(capture_transform_pipeline(tangent.decoder.state(), layout, 3, t, 0));
++        require(t.latched_tangents && !t.latched_normal && t.normal_components == 3,
++                "only the binormal and tangent come from the latch");
++        const auto source = generate_transform_glsl(t, TransformArithmetic::float32_candidate_v1).source;
++        require(source.find("vec3 normalIn = a_normal;") != std::string::npos &&
++                    source.find("vec3 tangentIn = u_latched_normal[2].xyz;") != std::string::npos,
++                "the normal stays the vertex's own");
++    }
+     TransformPipeline attribute = p;
+     attribute.latched_normal = false;
+     require(generate_transform_glsl(attribute, TransformArithmetic::float32_candidate_v1, false).key != shader.key,

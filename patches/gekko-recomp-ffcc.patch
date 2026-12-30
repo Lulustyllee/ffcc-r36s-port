@@ -1,0 +1,697 @@
+diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
+index a491a07..7f191da 100644
+--- a/frontend/include/gcrt/frontend.hpp
++++ b/frontend/include/gcrt/frontend.hpp
+@@ -6,8 +6,24 @@
+ #include <cstdint>
+ #include <vector>
+ 
++union SDL_Event;
++
+ namespace gcrt {
+ 
++// A menu the game's port draws itself, in place of sbc-port-overlay's. frame() runs on the thread that shows the
++// frames, the rest on the game's thread.
++struct GameMenu {
++    virtual ~GameMenu() = default;
++    virtual void event(const SDL_Event&) = 0;
++    // The game stands still, without input, while it is open.
++    virtual bool open() const = 0;
++    virtual bool quit() const = 0;
++    // True once whenever the last frame has to be shown again.
++    virtual bool redraw() = 0;
++    // GL context current, framebuffer 0 bound with the game's frame, right before the swap.
++    virtual void frame(int width, int height) = 0;
++};
++
+ // A REL file on the disc, and where the game links it.
+ struct ModulePlace {
+     const char* file;
+@@ -32,10 +48,13 @@ struct GameInfo {
+     std::uint32_t retrace_wait = 0;
+     // More tasks absorb slow frames and add input lag; 0 keeps Starlet's default.
+     unsigned queued_tasks = 0;
++    // Lets the GPU run a frame behind: faster when it is busy for most of a frame, for a frame of latency.
++    bool frame_ahead = false;
+     // Swaps don't block the GL thread, but frames may show late when the GPU is behind.
+     bool present_thread = false;
+     // In the game's order. Translated at first launch with the executable instead of when the game links them.
+     std::vector<ModulePlace> modules = {};
++    GameMenu* menu = nullptr;
+ };
+ 
+ // argv: DISC SAVES SHADER_CACHE [options].
+diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
+index 1529f17..50a8334 100644
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -238,13 +238,18 @@ void frame(SDL_Window* window) {
+ } // namespace overlay
+ #endif
+ 
++GameMenu* game_menu = nullptr;
++
+ // Call on the thread that owns SDL's events.
+ void poll_quit() {
++    starlet::host::poll_events([](const SDL_Event& e) {
++        if (game_menu) game_menu->event(e);
+ #ifdef PORT_HAS_OVERLAY
+-    starlet::host::poll_events([](const SDL_Event& e) { overlay::event(e); });
+-#else
+-    starlet::host::poll_events();
++        else overlay::event(e);
++        if (game_menu && e.type == SDL_CONTROLLERDEVICEADDED && overlay::open_controllers) overlay::open_controllers();
+ #endif
++    });
++    if (game_menu && game_menu->quit()) starlet::host::exit_now(0);
+     if (starlet::host::quit_requested()) starlet::host::exit_now(0);
+ }
+ 
+@@ -293,12 +298,12 @@ public:
+             write_ppm(efb_dump + name, r_.readback(), 640, efb_height_);
+             log("efb dump: copy %d,%d %dx%d stride %zu\n", plan.x, plan.y, plan.width, plan.height, plan.stride);
+         }
+-        r_.copy_display(plan, phys(xfb), kRamSize - (xfb & 0x01FFFFFF));
++        r_.copy_display(plan, phys(xfb), kRamMapped - (xfb & 0x01FFFFFF));
+     }
+     void texture_copy(const sg::TextureCopy& plan, std::uint32_t address) override {
+         static const bool sync = std::getenv("GCRT_COPY_SYNC") != nullptr;
+-        if (sync) r_.copy_texture(plan, phys(address), kRamSize - (address & 0x01FFFFFF));
+-        else r_.copy_texture_resident(plan, phys(address), kRamSize - (address & 0x01FFFFFF), address);
++        if (sync) r_.copy_texture(plan, phys(address), kRamMapped - (address & 0x01FFFFFF));
++        else r_.copy_texture_resident(plan, phys(address), kRamMapped - (address & 0x01FFFFFF), address);
+     }
+     std::uint32_t peek(bool depth, int x, int y) override { return depth ? r_.peek_depth(x, y) : r_.peek_color(x, y); }
+     int snapshot_efb() override { return r_.snapshot_efb(); }
+@@ -345,9 +350,13 @@ public:
+         if (on_attach) on_attach();
+     }
+     void feed(const std::uint8_t* bytes, std::size_t size) override {
+-        std::uint64_t t = thread_cpu_ns();
+         inner_->feed(bytes, size);
+-        gx_cpu_ns += thread_cpu_ns() - t;
++        // A system call. The thread does nothing else, so its whole time counts.
++        if (!(++feeds_ & 63)) {
++            const std::uint64_t now = thread_cpu_ns();
++            gx_cpu_ns += now - counted_;
++            counted_ = now;
++        }
+     }
+     std::uint32_t peek(bool depth, int x, int y) override { return inner_->peek(depth, x, y); }
+     void poke(bool depth, int x, int y, std::uint32_t v) override { inner_->poke(depth, x, y, v); }
+@@ -371,6 +380,8 @@ public:
+ 
+ private:
+     GxBackend* inner_;
++    unsigned feeds_ = 0;
++    std::uint64_t counted_ = 0;
+ };
+ 
+ // The libEGL that SDL loaded, and the display of the context current at construction. Empty without EGL.
+@@ -578,6 +589,10 @@ struct Pads {
+ #ifdef PORT_HAS_OVERLAY
+         if (overlay::captured()) return p;
+ #endif
++        if (game_menu && game_menu->open()) {
++            after_menu = true;
++            return p;
++        }
+         static const starlet::host::GameCubeMapping layout = mapping();
+         const auto pad = starlet::host::to_gamecube(controllers->state(0), layout);
+         std::uint16_t b = pad.buttons;
+@@ -599,8 +614,17 @@ struct Pads {
+         if (keys[SDL_SCANCODE_UP]) p.stick_y = 228;
+         if (keys[SDL_SCANCODE_DOWN]) p.stick_y = 28;
+         p.buttons = b;
++        if (after_menu) { // the button that closed the menu is not for the game
++            if (b) {
++                PadState idle;
++                idle.connected = true;
++                return idle;
++            }
++            after_menu = false;
++        }
+         return p;
+     }
++    bool after_menu = false;
+ };
+ 
+ void write_ppm(const std::string& path, const std::vector<std::uint8_t>& rgba, int width, int height) {
+@@ -719,7 +743,11 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+     if (game.config) request.config = game.config;
+     request.layout = shipped_file("layout.list");
+     gcbe::source_sha1(dol, request, sha1);
+-    const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
++    // GCRT_BLOCK_LIST=FILE: code that logs its blocks (gcbe --blocks) for a program with a gc_block_log.
++    const char* block_list = std::getenv("GCRT_BLOCK_LIST");
++    if (block_list) request.options.blocks = block_list;
++    const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) +
++                             (block_list ? ".blocks.gcbe" : ".gcbe");
+     const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
+     log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
+     gcbe::enable_module_translation(path + ".modules");
+@@ -898,6 +926,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     sg::GlesLimits limits;
+     limits.efb.height = game.efb_height;
+     if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
++    if (const char* tasks = std::getenv("GCRT_QUEUED_TASKS")) limits.queued_tasks = std::strtoul(tasks, nullptr, 10);
++    // Half resolution, for GPUs that cannot keep up.
++    if (std::getenv("GCRT_HALF")) limits.render_divisor = 2;
+     limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
+     // Recompiled code writes guest RAM without telling the renderer.
+     limits.direct.stamp_resident_copies = true;
+@@ -911,11 +942,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     // Read back on the GL thread, before the image is swapped out.
+     static std::mutex capture_mutex;
+     static std::string capture_path;
++    game_menu = game.menu;
+     renderer.set_swap([&display, &game] {
++        if (game_menu) {
++            int w = 0, h = 0;
++            SDL_GL_GetDrawableSize(display.window, &w, &h);
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++            game_menu->frame(w, h);
++        }
+ #ifdef PORT_HAS_OVERLAY
+-        overlay::init(game.title,
+-                      game.overlay_ready); // for GCRT_GL_INLINE, where no submission thread bound the context
+-        overlay::frame(display.window);
++        else {
++            overlay::init(game.title,
++                          game.overlay_ready); // for GCRT_GL_INLINE, where no submission thread bound the context
++            overlay::frame(display.window);
++        }
+ #endif
+         std::string path;
+         {
+@@ -937,6 +977,8 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         }
+         SDL_GL_SwapWindow(display.window);
+     });
++    const char* frames = std::getenv("GCRT_FRAMES_IN_FLIGHT");
++    if (frames ? std::atoi(frames) == 2 : game.frame_ahead) renderer.set_frames_in_flight(2);
+     const bool built = prepare_programs(renderer, display.window);
+     if (translated || built) finish_cache_writes(cache);
+     static StarletRenderer adapter(renderer, game.efb_height);
+@@ -963,7 +1005,7 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+                                       if (presenter) display.bind_without_window();
+                                       else SDL_GL_MakeCurrent(display.window, display.gl);
+ #ifdef PORT_HAS_OVERLAY
+-                                      if (!presenter) overlay::init(game.title, game.overlay_ready);
++                                      if (!presenter && !game_menu) overlay::init(game.title, game.overlay_ready);
+ #endif
+                                       if (!gl_known) {
+                                           gl_pthread = pthread_self();
+@@ -1030,7 +1072,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         pads.update();
+         if (game.retrace) game.retrace(field);
+         gx_flush();
+-        if (!capture.empty() && field % capture_every == 0) {
++        // GCRT_CAPTURE_BURST=N: N pictures in a row, two fields apart, instead of one.
++        static const unsigned burst = std::getenv("GCRT_CAPTURE_BURST") ? std::atoi(std::getenv("GCRT_CAPTURE_BURST")) : 1;
++        if (!capture.empty() && field % capture_every < burst * 2 && field % capture_every % 2 == 0) {
+             char name[64];
+             std::snprintf(name, sizeof name, "/frame-%05llu.ppm", static_cast<unsigned long long>(field));
+             std::lock_guard<std::mutex> lock(capture_mutex);
+@@ -1040,9 +1084,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+         int dw = 0, dh = 0;
+         SDL_GL_GetDrawableSize(display.window, &dw, &dh);
+         // On the renderer's thread, after the commands queued so far.
+-        gx_post([vi_xfb = xfb, dw, dh] {
+-            std::uint64_t t = thread_cpu_ns();
++        const auto show = [vi_xfb = xfb, dw, dh](bool again) {
+             const std::uint32_t xfb = shown_xfb(vi_xfb);
++            if (again) renderer.present_again();
+             int w = 0, h = 0;
+             std::size_t stride = 0;
+             if (xfb_info(xfb, w, h, stride)) {
+@@ -1055,8 +1099,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             } else {
+                 renderer.present_framebuffer({}, dw, dh, true);
+             }
+-            gx_cpu_ns += thread_cpu_ns() - t;
+-        });
++        };
++        const bool again = game_menu && game_menu->redraw();
++        gx_post([show, again] { show(again); });
++        if (game_menu && game_menu->open()) {
++            const std::uint64_t opened = now_ns();
++            while (game_menu->open()) {
++                SDL_Delay(12);
++                poll_quit();
++                if (game_menu->redraw()) gx_post([show] { show(true); });
++            }
++            pads.update();
++            log("Menu: open for %.1f s\n", (now_ns() - opened) / 1e9);
++        }
+         static std::uint64_t paced_copies = 0, paced_field = 0;
+         static unsigned slowest = 0, late = 0, paced = 0;
+         if (const std::uint64_t copies = gx_stats().display_copies; copies != paced_copies) {
+diff --git a/recompiler/a64_translate.cpp b/recompiler/a64_translate.cpp
+index 8bb1529..586e914 100644
+--- a/recompiler/a64_translate.cpp
++++ b/recompiler/a64_translate.cpp
+@@ -76,6 +76,7 @@ bool translate_files(const Request& request, Stats& stats, const Progress& progr
+     else if (!gcr::load_dtk_symbols(request.symbols, symbols, error)) return false;
+     gcr::Config config;
+     if (!request.config.empty() && !gcr::load_config(request.config, config, error)) return false;
++    for (const auto& p : config.poke) image.poke(p.first, p.second);
+     gcr::Program program;
+     gcr::ProgramOptions po;
+     po.exact = request.exact;
+diff --git a/recompiler/image.cpp b/recompiler/image.cpp
+index 70a66e9..84538f3 100644
+--- a/recompiler/image.cpp
++++ b/recompiler/image.cpp
+@@ -95,6 +95,7 @@ bool Image::in_text(std::uint32_t address) const {
+ }
+ 
+ std::uint32_t Image::read32(std::uint32_t address) const {
++    if (const auto poked = pokes_.find(address); poked != pokes_.end()) return poked->second;
+     const auto* s = find(address, 4);
+     if (!s) return 0;
+     return be32(&file_[s->offset + (address - s->address)]);
+@@ -162,6 +163,10 @@ bool load_config(const std::string& path, Config& out, std::string& error) {
+             out.exact[a] = true;
+         } else if (kind == "skip") {
+             out.skip[a] = true;
++        } else if (kind == "poke") {
++            std::string word;
++            words >> word;
++            out.poke[a] = static_cast<std::uint32_t>(std::strtoul(word.c_str(), nullptr, 16));
+         } else {
+             error = path + ":" + std::to_string(number) + ": unknown directive " + kind;
+             return false;
+diff --git a/recompiler/image.hpp b/recompiler/image.hpp
+index 43fcc4c..f01ab12 100644
+--- a/recompiler/image.hpp
++++ b/recompiler/image.hpp
+@@ -20,6 +20,8 @@ public:
+     bool contains(std::uint32_t address, std::uint32_t size = 4) const;
+     bool in_text(std::uint32_t address) const;
+     std::uint32_t read32(std::uint32_t address) const;
++    // What read32 returns for the word instead. bytes() keeps the original.
++    void poke(std::uint32_t address, std::uint32_t word) { pokes_[address] = word; }
+     const std::vector<Section>& sections() const { return sections_; }
+     std::uint32_t entry() const { return entry_; }
+     std::uint32_t bss_address() const { return bss_address_; }
+@@ -28,6 +30,7 @@ public:
+ 
+ private:
+     bool parse(std::string& error);
++    std::map<std::uint32_t, std::uint32_t> pokes_;
+     const Section* find(std::uint32_t address, std::uint32_t size) const;
+     std::vector<std::uint8_t> file_;
+     std::vector<Section> sections_;
+@@ -49,6 +52,7 @@ bool load_dtk_symbols(const std::string& path, std::vector<FunctionSymbol>& out,
+ //   function ADDR SIZE [NAME]  add or resize a function
+ //   exact ADDR           keep every guest register in the context across calls
+ //   skip ADDR            do not recompile the function at ADDR
++//   poke ADDR WORD       recompile this instruction in place of the one at ADDR
+ struct Config {
+     std::map<std::uint32_t, std::string> hle;
+     std::map<std::uint32_t, std::string> wrap;
+@@ -56,6 +60,7 @@ struct Config {
+     std::vector<FunctionSymbol> functions;
+     std::map<std::uint32_t, bool> exact;
+     std::map<std::uint32_t, bool> skip;
++    std::map<std::uint32_t, std::uint32_t> poke;
+ };
+ bool load_config(const std::string& path, Config& out, std::string& error);
+ 
+diff --git a/recompiler/main.cpp b/recompiler/main.cpp
+index 02da8cd..bd055a8 100644
+--- a/recompiler/main.cpp
++++ b/recompiler/main.cpp
+@@ -59,6 +59,7 @@ int main(int argc, char** argv) {
+     else if (!load_dtk_symbols(symbols, syms, error)) die(error);
+     Config config;
+     if (!config_path.empty() && !load_config(config_path, config, error)) die(error);
++    for (const auto& p : config.poke) image.poke(p.first, p.second);
+ 
+     ProgramOptions options;
+     options.check_returns = check_returns;
+diff --git a/runtime/include/gcrt/io.hpp b/runtime/include/gcrt/io.hpp
+index 4d5833d..4f6b3e2 100644
+--- a/runtime/include/gcrt/io.hpp
++++ b/runtime/include/gcrt/io.hpp
+@@ -37,6 +37,7 @@ struct CpuFifo {
+ 
+ void io_init();
+ void set_gather_pipe(GatherPipe*);
++GatherPipe* gather_pipe();
+ void set_efb_access(EfbAccess*);
+ void raise_pi(std::uint32_t bits);
+ CpuFifo cpu_fifo();
+diff --git a/runtime/include/gcrt/runtime.hpp b/runtime/include/gcrt/runtime.hpp
+index 7602cc9..5746db1 100644
+--- a/runtime/include/gcrt/runtime.hpp
++++ b/runtime/include/gcrt/runtime.hpp
+@@ -12,6 +12,8 @@
+ namespace gcrt {
+ 
+ constexpr std::uint32_t kRamSize = 24u * 1024 * 1024;
++// Mapped past the console's memory. No game data lies there, so a port may point screen copies at it.
++constexpr std::uint32_t kRamMapped = 32u * 1024 * 1024;
+ constexpr std::uint32_t kAramSize = 16u * 1024 * 1024;
+ // Wii: mapped at 0x90000000 (cached) and 0xD0000000 (uncached).
+ constexpr std::uint32_t kMem2Size = 64u * 1024 * 1024;
+@@ -48,7 +50,7 @@ inline bool phys_ok(std::uint32_t physical, std::uint32_t size) {
+         physical -= kMem2Physical;
+         return physical < kMem2Size && size <= kMem2Size - physical;
+     }
+-    return physical < kRamSize && size <= kRamSize - physical;
++    return physical < kRamMapped && size <= kRamMapped - physical;
+ }
+ inline std::uint32_t read32(std::uint32_t va) { return gc_ld32(gc_mem, va); }
+ inline std::uint32_t read16(std::uint32_t va) { return gc_ld16(gc_mem, va); }
+diff --git a/runtime/src/boot.cpp b/runtime/src/boot.cpp
+index 36ad190..912304e 100644
+--- a/runtime/src/boot.cpp
++++ b/runtime/src/boot.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <cstdlib>
+ #include <cstring>
++#include <sstream>
++#include <string>
+ #include <vector>
+ 
+ namespace gcrt {
+@@ -114,6 +116,24 @@ bool boot(const BootOptions& options, std::string& error) {
+     write32(kMemorySize, kRamSize);
+     write32(kConsoleType, kRetailGameCube);
+     write32(kArenaLow, 0); // OSInit takes the linker's
++    // Development aid: the game's command line, which a disc's bi2 can carry. GCRT_GAME_ARGS="a b"
++    // becomes argv[1], argv[2]; the start code relocates the offsets and moves the arena below them.
++    if (const char* line = std::getenv("GCRT_GAME_ARGS")) {
++        std::vector<std::string> words{"game"};
++        std::istringstream in(line);
++        for (std::string word; in >> word;) {
++            words.push_back(word);
++        }
++        constexpr std::uint32_t kArguments = 0x40;
++        std::uint32_t text = kArguments + 4 + 4 * static_cast<std::uint32_t>(words.size());
++        write32(bi2 + 8, kArguments);
++        write32(bi2 + kArguments, static_cast<std::uint32_t>(words.size()));
++        for (std::size_t n = 0; n < words.size(); ++n) {
++            write32(bi2 + kArguments + 4 + 4 * static_cast<std::uint32_t>(n), text);
++            std::memcpy(host(bi2 + text), words[n].c_str(), words[n].size() + 1);
++            text += static_cast<std::uint32_t>(words[n].size()) + 1;
++        }
++    }
+     write32(kArenaHigh, bi2);
+     write32(kFstAddress, fst);
+     write32(kFstMaxSize, fst_max);
+diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
+index e2c2474..32072dc 100644
+--- a/runtime/src/dsp.cpp
++++ b/runtime/src/dsp.cpp
+@@ -142,8 +142,17 @@ struct ModelDsp {
+             if (boot_mails.size() == kBootMailCount) boot();
+             return;
+         }
+-        if (ucode) ucode->mail(mail);
+-        else if (verbosity > 1) log("DSP: mail %08x to unknown microcode\n", mail);
++        if (ucode) {
++            ucode->mail(mail);
++            // AXQuit, which FFCC calls to resize its sound memory.
++            if (ucode->returned_to_boot_rom()) {
++                if (verbosity > 0) log("DSP: %s ended, back in the boot ROM\n", ucode->name());
++                ucode = nullptr;
++                booted = false;
++                boot_mails.clear();
++                out->send_mail(kBootRomGreeting, false);
++            }
++        } else if (verbosity > 1) log("DSP: mail %08x to unknown microcode\n", mail);
+     }
+     void boot() {
+         // (command, value) pairs, in whatever order the game sends them.
+diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
+index b6f7939..c3b2ed0 100644
+--- a/runtime/src/gx.cpp
++++ b/runtime/src/gx.cpp
+@@ -66,6 +66,13 @@ constexpr std::size_t kFeedThreshold = 4 * 1024;
+ std::atomic<std::uint32_t> gp_read{0};
+ std::atomic<unsigned> gp_epoch{0};
+ std::uint32_t pending_end = 0;
++// Once the GX thread has run dry it sleeps until this much is queued or something waits for it: waking it for every
++// kFeedThreshold bytes costs more than decoding them. GCRT_GX_WAKE sets it.
++std::size_t wake_bytes() {
++    static const char* const v = std::getenv("GCRT_GX_WAKE");
++    static const std::size_t bytes = v ? std::strtoull(v, nullptr, 10) : 32 * 1024;
++    return bytes;
++}
+ 
+ // GXDrawDone's wait ends at any finish interrupt. A console's GP raises the one before long before the game asks for the
+ // next; the GX thread may not, so a finish waits while a later draw done is queued.
+@@ -97,8 +104,10 @@ struct Worker {
+     std::mutex mutex;
+     std::condition_variable work, progress;
+     std::deque<Item> items;
++    std::vector<std::vector<std::uint8_t>> spares; // emptied, for the guest thread to fill again
+     std::size_t queued = 0;
+     bool busy = false;
++    bool asleep = false, hurry = false;
+     std::thread thread;
+     std::thread::id id;
+ 
+@@ -107,15 +116,18 @@ struct Worker {
+             id = std::this_thread::get_id();
+             backend->attach();
+             std::uint64_t draw_dones_read = 0;
++            std::unique_lock<std::mutex> lock(mutex);
+             for (;;) {
+-                Item item;
+-                {
+-                    std::unique_lock<std::mutex> lock(mutex);
+-                    work.wait(lock, [this] { return !items.empty(); });
+-                    item = std::move(items.front());
+-                    items.pop_front();
+-                    busy = true;
++                if (items.empty()) {
++                    hurry = false;
++                    asleep = true;
++                    work.wait(lock, [this] { return !items.empty() && (hurry || queued >= wake_bytes()); });
++                    asleep = false;
+                 }
++                Item item = std::move(items.front());
++                items.pop_front();
++                busy = true;
++                lock.unlock();
+                 if (item.task) item.task();
+                 else backend->feed(item.bytes.data(), item.bytes.size());
+                 if (item.fifo_end && item.epoch == gp_epoch.load(std::memory_order_relaxed))
+@@ -126,28 +138,45 @@ struct Worker {
+                         finish_read(count, draw_dones_read);
+                     });
+                 }
+-                {
+-                    std::lock_guard<std::mutex> lock(mutex);
+-                    queued -= item.bytes.size();
+-                    busy = false;
++                item.task = nullptr;
++                lock.lock();
++                queued -= item.bytes.size();
++                busy = false;
++                if (item.bytes.capacity() && spares.size() < 32) {
++                    item.bytes.clear();
++                    spares.push_back(std::move(item.bytes));
+                 }
+                 progress.notify_all();
+             }
+         });
+         thread.detach();
+     }
++    // Under the lock.
++    void rush() {
++        hurry = true;
++        if (asleep && !items.empty()) work.notify_one();
++    }
+     template <class Ready> void wait(std::unique_lock<std::mutex>& lock, const char* what, Ready ready) {
+         if (ready()) return;
++        rush();
+         const std::uint64_t since = now_ns();
+         progress.wait(lock, ready);
+         note_stall(what, now_ns() - since);
+     }
+-    void post(Item item, std::size_t limit) {
++    // An emptied buffer, if there is one.
++    std::vector<std::uint8_t> post(Item item, std::size_t limit, bool urgent) {
+         std::unique_lock<std::mutex> lock(mutex);
+         wait(lock, "full graphics queue", [&] { return !queued || queued + item.bytes.size() <= limit; });
+         queued += item.bytes.size();
+         items.push_back(std::move(item));
+-        work.notify_one();
++        if (urgent) rush();
++        else if (asleep && queued >= wake_bytes()) work.notify_one();
++        std::vector<std::uint8_t> spare;
++        if (!spares.empty()) {
++            spare = std::move(spares.back());
++            spares.pop_back();
++        }
++        return spare;
+     }
+     void drain() {
+         std::unique_lock<std::mutex> lock(mutex);
+@@ -280,6 +309,7 @@ struct PixelEngine final : Device {
+ 
+ CommandProcessor cp;
+ PixelEngine pe;
++void hand_over(bool urgent);
+ 
+ // GCRT_GX_TRACE: recent gather bursts and CPU FIFO changes, printed when the backend rejects the stream.
+ struct TraceEntry {
+@@ -351,7 +381,7 @@ struct Pipe final : GatherPipe {
+             const bool draw_done = has_draw_done(seam, sizeof seam) || has_draw_done(bytes, 32 * count);
+             std::memcpy(seam, bytes + 32 * count - 4, 4);
+             if (draw_done) ++draw_dones;
+-            if (draw_done || pending.size() >= threshold) gx_flush();
++            if (draw_done || pending.size() >= threshold) hand_over(draw_done);
+         }
+     }
+ };
+@@ -416,9 +446,18 @@ void gx_trace_dump() {
+     }
+ }
+ 
+-void gx_flush() {
+-    if (gc_gp.fill >= 32) gc_gather_burst();
+-    if (pending.empty()) return;
++namespace {
++// Guest thread: items were queued that the GX thread may leave until there are more.
++bool left_waiting = false;
++
++void hand_over(bool urgent) {
++    if (pending.empty()) {
++        if (urgent && std::exchange(left_waiting, false)) {
++            std::lock_guard<std::mutex> lock(worker->mutex);
++            worker->rush();
++        }
++        return;
++    }
+     // GCRT_GX_COST_NS: guest time charged per GX byte, to reproduce slow hosts.
+     static const std::uint64_t cost =
+         std::getenv("GCRT_GX_COST_NS") ? std::strtoull(std::getenv("GCRT_GX_COST_NS"), nullptr, 10) : 0;
+@@ -435,8 +474,9 @@ void gx_flush() {
+         item.fifo_end = pending_end;
+         item.epoch = gp_epoch.load(std::memory_order_relaxed);
+         item.draw_dones = draw_dones;
++        left_waiting = !urgent;
++        pending = worker->post(std::move(item), cp.queue_limit(), urgent);
+         pending.reserve(kFeedThreshold + GC_GATHER_BATCH);
+-        worker->post(std::move(item), cp.queue_limit());
+     } else if (backend) {
+         std::vector<std::uint8_t> bytes;
+         bytes.swap(pending);
+@@ -449,6 +489,12 @@ void gx_flush() {
+         pending.clear();
+     }
+ }
++} // namespace
++
++void gx_flush() {
++    if (gc_gp.fill >= 32) gc_gather_burst();
++    hand_over(true);
++}
+ 
+ bool gx_busy() {
+     if (!worker) return false;
+@@ -470,7 +516,8 @@ void gx_post(std::function<void()> task) {
+     Worker::Item item;
+     item.task = std::move(task);
+     item.draw_dones = draw_dones;
+-    worker->post(std::move(item), cp.queue_limit());
++    left_waiting = false;
++    worker->post(std::move(item), cp.queue_limit(), true);
+ }
+ 
+ void gx_call(const std::function<void()>& task) {
+diff --git a/runtime/src/gx_starlet.cpp b/runtime/src/gx_starlet.cpp
+index 68fd25f..0a86e5d 100644
+--- a/runtime/src/gx_starlet.cpp
++++ b/runtime/src/gx_starlet.cpp
+@@ -47,10 +47,18 @@ struct RamReader final : sg::MemoryReader {
+         if (!phys_ok(address, static_cast<std::uint32_t>(size))) return {};
+         return {phys(address), size};
+     }
++    // Display lists are parsed where they are, which also lets the renderer know them by address.
++    sg::ByteView begin_borrow(std::uint32_t address, std::size_t size) override {
++        static const bool copies = std::getenv("GCRT_GX_COPY_LISTS") != nullptr;
++        if (copies) return {};
++        return view(address, size);
++    }
+     sg::MemoryArrayView array_view(std::uint32_t address) override {
+         const std::uint32_t physical = address & 0x3FFFFFFFu;
+         if (!phys_ok(physical, 1)) return {};
+-        const std::uint32_t end = physical >= kMem2Physical ? kMem2Physical + kMem2Size : kRamSize;
++        const std::uint32_t end = physical >= kMem2Physical ? kMem2Physical + kMem2Size
++                                  : physical >= kRamSize    ? kRamMapped
++                                                            : kRamSize;
+         return {{phys(physical), end - physical}, 0, false, 0};
+     }
+     std::uint64_t range_generation(const sg::MemoryArrayView&, std::uint32_t address, std::size_t size) override {
+@@ -192,10 +200,30 @@ struct Sink final : sg::CommandSink {
+             static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
+             static std::map<std::uint64_t, unsigned> seen;
+             if (log_copies) copy_targets[destination] = plan.format;
++            if (log_copies) {
++                static std::map<std::string, unsigned> counts;
++                static unsigned total = 0;
++                char key[96];
++                std::snprintf(key, sizeof key, "%08x fmt %u depth %d %dx%d at %d,%d clear %d", destination, plan.format,
++                              plan.depth, plan.width, plan.height, plan.x, plan.y, clear);
++                ++counts[key];
++                if (++total % 3000 == 0) {
++                    for (const auto& [k, n] : counts) log("gx: copies: %5u %s\n", n, k.c_str());
++                    log("gx: copies: ---- at %u\n", total);
++                    counts.clear();
++                }
++            }
+             if (log_copies && !seen[(std::uint64_t(destination) << 32) | command]++)
+                 log("gx: texture copy to %08x format %u depth %d half %d rect %d,%d %dx%d stride %zu clear %d filter %d,%d,%d\n",
+                     destination, plan.format, plan.depth, plan.half_scale, plan.x, plan.y, plan.width, plan.height,
+                     plan.stride, clear, plan.filter[0], plan.filter[1], plan.filter[2]);
++            // Measurements only: GCRT_GX_SKIPCOPY=640x448,640x224 drops the copies of those sizes that do not clear.
++            static const char* skip = std::getenv("GCRT_GX_SKIPCOPY");
++            if (skip && !clear) {
++                char size[24];
++                std::snprintf(size, sizeof size, "%dx%d", plan.width, plan.height);
++                if (std::strstr(skip, size)) return;
++            }
+             if (renderer) renderer->texture_copy(plan, destination);
+         }
+     }
+diff --git a/runtime/src/io.cpp b/runtime/src/io.cpp
+index feba461..a5f2a2c 100644
+--- a/runtime/src/io.cpp
++++ b/runtime/src/io.cpp
+@@ -112,6 +112,7 @@ void register_device(std::uint32_t base, std::uint32_t size, Device* device) {
+ }
+ void register_hollywood(Device* device) { hollywood = device; }
+ void set_gather_pipe(GatherPipe* p) { fifo_pipe = p; }
++GatherPipe* gather_pipe() { return fifo_pipe; }
+ void set_efb_access(EfbAccess* e) { efb = e; }
+ 
+ std::uint32_t pi_mask() { return pi_device.mask; }
+diff --git a/runtime/src/memory.cpp b/runtime/src/memory.cpp
+index 65c63d0..f4e2c7d 100644
+--- a/runtime/src/memory.cpp
++++ b/runtime/src/memory.cpp
+@@ -24,7 +24,7 @@ Console console = Console::GameCube;
+ namespace {
+ constexpr std::uint64_t kSpace = 0x100000000ull;
+ constexpr std::size_t kGuard = 0x10000; // translated code adds an access's offset to a host address
+-constexpr std::size_t kRamMap = 32u * 1024 * 1024;
++constexpr std::size_t kRamMap = kRamMapped;
+ constexpr std::size_t kLockedCache = 64u * 1024;
+ std::uint8_t* aram_ = nullptr;
+ bool reserved = false, zero_based = false, ready = false;
+@@ -198,6 +198,7 @@ void ram_tracking_enable() {
+ std::uint64_t ram_range_generation(std::uint32_t physical, std::uint32_t size) {
+     std::size_t first = 0, last = 0;
+     if (!tracking || !size || !page_range(physical, size, first, last)) return 0;
++    if (physical >= kRamSize && physical < kMem2Physical) return 0;
+     if ((physical >= kMem2Physical ? kMem2Physical + kMem2Size : kRamSize) - physical < size) return 0;
+     std::uint64_t newest = 0;
+     bool untracked = false;

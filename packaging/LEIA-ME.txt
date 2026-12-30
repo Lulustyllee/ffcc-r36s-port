@@ -1,0 +1,31 @@
+FINAL FANTASY CRYSTAL CHRONICLES - port nativo (experimental)
+https://github.com/Lulustyllee/ffcc-r36s-port
+Desenvolvido com auxilio de IA.
+
+INSTALAR
+1. Copie o arquivo "Final Fantasy Crystal Chronicles.sh" e a pasta "ffcc" para a pasta de ports do cartao:
+   - ArkOS, ArkOS4Clone, dArkOS, ROCKNIX, Knulli, Batocera: roms/ports (os dois juntos)
+   - muOS: o .sh em ROMS/Ports e a pasta "ffcc" em ports
+2. Copie a ISO americana do jogo (codigo GCCE01; .iso, .gcm ou .rvz) para a pasta ffcc/gamefiles.
+   Ela nao vem neste zip.
+3. Atualize a lista de jogos, ou reinicie o aparelho, e abra o jogo em Ports.
+
+A primeira abertura demora mais: o jogo e preparado para o aparelho e aparece uma barra. As outras sao rapidas.
+
+PRECISA DE
+- Aparelho ARM de 64 bits com OpenGL ES 3.1 e 1 GB de memoria.
+- PortMaster instalado (e dele que vem o mapa dos botoes).
+- Uns 1,5 GB livres no cartao, contando a ISO.
+
+BOTOES (posicoes do R36S)
+- Fn: menu com medidor de FPS, medidor de temperatura e sair do jogo. Em aparelho sem Fn, use SELECT.
+- SELECT + START: fecha o jogo na hora.
+- O A do GameCube e o botao de baixo.
+
+SE NAO ABRIR
+Nao abra varias vezes seguidas: so os dois ultimos registros ficam guardados.
+Abra uma issue no GitHub com ffcc/log.txt e ffcc/log_anterior.txt e diga qual e o aparelho e o sistema.
+
+Testado so em um R36XX (variacao do R36S, chip RK3326) com ArkOS4Clone 20261126.
+Em outros aparelhos e sistemas ainda e experimental.
+Os programas livres usados e as licencas estao na pasta ffcc/licencas.
